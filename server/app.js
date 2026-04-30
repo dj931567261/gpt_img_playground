@@ -3,7 +3,7 @@ import path from 'node:path'
 import { createServer } from 'node:http'
 import { pipeline } from 'node:stream/promises'
 import { ApiError, errorBody, toApiError } from './errors.js'
-import { generateManagedImage } from './managedService.js'
+import { generateManagedImage, inspectManagedKeyQuota } from './managedService.js'
 import { renderAdminContent, renderAdminPage } from './adminPage.js'
 
 const DEFAULT_BODY_LIMIT = 600 * 1024 * 1024
@@ -226,6 +226,11 @@ async function handleRequest(req, res, { db, distDir, adminToken, env }) {
 
     if (url.pathname === '/api/managed/generate' && req.method === 'POST') {
       const result = await generateManagedImage(db, await readJson(req))
+      return sendJson(res, 200, result)
+    }
+
+    if (url.pathname === '/api/managed/quota' && req.method === 'POST') {
+      const result = inspectManagedKeyQuota(db, await readJson(req))
       return sendJson(res, 200, result)
     }
 

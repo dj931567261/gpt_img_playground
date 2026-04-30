@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { normalizeBaseUrl } from '../lib/api'
+import { fetchManagedKeyQuota, normalizeBaseUrl, type ManagedKeyQuotaResult } from '../lib/api'
 import { isApiProxyAvailable, readClientDevProxyConfig } from '../lib/devProxy'
 import { useStore, exportData, importData, clearAllData } from '../store'
 import { DEFAULT_IMAGES_MODEL, DEFAULT_RESPONSES_MODEL, DEFAULT_SETTINGS, type AppSettings } from '../types'
@@ -16,6 +16,10 @@ export default function SettingsModal() {
   const [draft, setDraft] = useState<AppSettings>(settings)
   const [timeoutInput, setTimeoutInput] = useState(String(settings.timeout))
   const [showApiKey, setShowApiKey] = useState(false)
+  const [managedQuota, setManagedQuota] = useState<ManagedKeyQuotaResult | null>(null)
+  const [managedQuotaLoading, setManagedQuotaLoading] = useState(false)
+  const [managedQuotaError, setManagedQuotaError] = useState('')
+  const managedQuotaRequestIdRef = useRef(0)
   const apiProxyAvailable = isApiProxyAvailable(readClientDevProxyConfig())
   const apiProxyEnabled = apiProxyAvailable && draft.apiProxy
 
@@ -29,6 +33,13 @@ export default function SettingsModal() {
       setTimeoutInput(String(settings.timeout))
     }
   }, [apiProxyAvailable, showSettings, settings])
+
+  const resetManagedQuotaState = useCallback(() => {
+    managedQuotaRequestIdRef.current += 1
+    setManagedQuota(null)
+    setManagedQuotaLoading(false)
+    setManagedQuotaError('')
+  }, [])
 
   const commitSettings = (nextDraft: AppSettings) => {
     const generationMode = nextDraft.generationMode === 'managed' ? 'managed' : DEFAULT_SETTINGS.generationMode
@@ -69,6 +80,65 @@ export default function SettingsModal() {
     setTimeoutInput(String(normalizedTimeout))
     commitSettings({ ...draft, timeout: normalizedTimeout })
   }, [draft, timeoutInput])
+
+  const loadManagedQuota = useCallback(async (managedKey: string, timeout: number) => {
+    const normalizedManagedKey = managedKey.trim()
+    if (!normalizedManagedKey) {
+      resetManagedQuotaState()
+      return
+    }
+
+    const requestId = managedQuotaRequestIdRef.current + 1
+    managedQuotaRequestIdRef.current = requestId
+    setManagedQuotaLoading(true)
+    setManagedQuotaError('')
+
+    try {
+      const quota = await fetchManagedKeyQuota({ managedKey: normalizedManagedKey, timeout })
+      if (managedQuotaRequestIdRef.current !== requestId) return
+      setManagedQuota(quota)
+    } catch (error) {
+      if (managedQuotaRequestIdRef.current !== requestId) return
+      setManagedQuota(null)
+      setManagedQuotaError(error instanceof Error ? error.message : String(error))
+    } finally {
+      if (managedQuotaRequestIdRef.current === requestId) {
+        setManagedQuotaLoading(false)
+      }
+    }
+  }, [resetManagedQuotaState])
+
+  useEffect(() => {
+    if (!showSettings || settings.generationMode !== 'managed') {
+      resetManagedQuotaState()
+      return
+    }
+
+    const managedKey = settings.managedKey.trim()
+    if (!managedKey) {
+      resetManagedQuotaState()
+      return
+    }
+
+    void loadManagedQuota(managedKey, settings.timeout)
+  }, [
+    loadManagedQuota,
+    resetManagedQuotaState,
+    settings.generationMode,
+    settings.managedKey,
+    settings.timeout,
+    showSettings,
+  ])
+
+  const handleRefreshManagedQuota = useCallback(() => {
+    const nextTimeout = Number(timeoutInput)
+    const normalizedTimeout =
+      timeoutInput.trim() === '' ? DEFAULT_SETTINGS.timeout : Number.isNaN(nextTimeout) ? draft.timeout : nextTimeout
+    setTimeoutInput(String(normalizedTimeout))
+    const nextDraft = { ...draft, timeout: normalizedTimeout }
+    commitSettings(nextDraft)
+    void loadManagedQuota(nextDraft.managedKey, normalizedTimeout)
+  }, [draft, loadManagedQuota, timeoutInput])
 
   useCloseOnEscape(showSettings, handleClose)
 
@@ -290,11 +360,17 @@ export default function SettingsModal() {
               </label>
                 </>
               ) : (
-                <label className="block">
+                <div className="block">
                   <span className="block text-xs text-gray-500 dark:text-gray-400 mb-1">托管 Key</span>
                   <input
                     value={draft.managedKey}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, managedKey: e.target.value }))}
+                    onChange={(e) => {
+                      const managedKey = e.target.value
+                      setDraft((prev) => ({ ...prev, managedKey }))
+                      if (managedKey.trim() !== settings.managedKey.trim()) {
+                        resetManagedQuotaState()
+                      }
+                    }}
                     onBlur={(e) => commitSettings({ ...draft, managedKey: e.target.value })}
                     type="password"
                     placeholder="mgk_..."
@@ -303,7 +379,51 @@ export default function SettingsModal() {
                   <div data-selectable-text className="mt-1 text-[10px] text-gray-400 dark:text-gray-500">
                     仅保存业务 Key；服务器不会向浏览器返回真实上游 API Key。
                   </div>
-                </label>
+                  <div className="mt-3 rounded-2xl border border-gray-200/70 bg-gray-50/80 px-3 py-3 dark:border-white/[0.08] dark:bg-white/[0.03]">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <div className="text-xs text-gray-500 dark:text-gray-400">当前剩余次数</div>
+                        <div className="mt-1 text-sm font-semibold text-gray-800 dark:text-gray-100">
+                          {managedQuotaLoading
+                            ? '查询中...'
+                            : managedQuota
+                              ? `${managedQuota.quotaRemaining} / ${managedQuota.quotaTotal}`
+                              : '未查询'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleRefreshManagedQuota}
+                        disabled={!draft.managedKey.trim() || managedQuotaLoading}
+                        className="rounded-xl border border-gray-200/80 bg-white/80 px-3 py-1.5 text-xs text-gray-600 transition hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/[0.08] dark:bg-white/[0.04] dark:text-gray-300 dark:hover:bg-white/[0.08]"
+                      >
+                        刷新
+                      </button>
+                    </div>
+                    {managedQuota ? (
+                      <div className="mt-2 text-[10px] text-gray-500 dark:text-gray-400">
+                        {managedQuota.name ? `托管 Key：${managedQuota.name}` : `Key：${managedQuota.keyPrefix || '已绑定'}`}
+                        {managedQuota.model ? ` · 模型：${managedQuota.model}` : ''}
+                        {!managedQuota.enabled
+                          ? ' · 当前托管 Key 已停用'
+                          : !managedQuota.channelEnabled
+                            ? ' · 当前上游渠道已停用'
+                            : managedQuota.channelName
+                              ? ` · 渠道：${managedQuota.channelName}`
+                              : ''}
+                      </div>
+                    ) : null}
+                    {managedQuotaError ? (
+                      <div className="mt-2 text-[10px] text-red-500 dark:text-red-400">
+                        {managedQuotaError}
+                      </div>
+                    ) : !draft.managedKey.trim() ? (
+                      <div className="mt-2 text-[10px] text-gray-400 dark:text-gray-500">
+                        保存托管 Key 后可查看当前剩余次数。
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
               )}
 
               <label className="block">

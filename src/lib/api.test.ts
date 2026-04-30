@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_PARAMS, DEFAULT_SETTINGS } from '../types'
-import { callImageApi } from './api'
+import { callImageApi, fetchManagedKeyQuota } from './api'
 
 describe('callImageApi', () => {
   afterEach(() => {
@@ -240,5 +240,36 @@ describe('callImageApi', () => {
       params: { ...DEFAULT_PARAMS },
       inputImageDataUrls: [],
     })).rejects.toThrow(/托管模式生成请求没有收到响应[\s\S]*内置后端[\s\S]*\/api\/managed\/generate/)
+  })
+
+  it('queries managed key quota through same-origin backend without sending upstream config', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      quotaRemaining: 7,
+      quotaTotal: 10,
+      model: 'gpt-image-2',
+      apiMode: 'images',
+      enabled: true,
+      channelEnabled: true,
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+
+    const result = await fetchManagedKeyQuota({
+      managedKey: 'mgk_test',
+      timeout: 30,
+    })
+
+    const request = fetchMock.mock.calls[0]
+    expect(request[0]).toBe('/api/managed/quota')
+    expect(JSON.parse(String((request[1] as RequestInit).body))).toEqual({ managedKey: 'mgk_test' })
+    expect(result).toMatchObject({
+      quotaRemaining: 7,
+      quotaTotal: 10,
+      model: 'gpt-image-2',
+      apiMode: 'images',
+      enabled: true,
+      channelEnabled: true,
+    })
   })
 })

@@ -1,4 +1,4 @@
-import type { AppSettings, ImageApiResponse, ResponsesApiResponse, TaskParams } from '../types'
+import type { ApiMode, AppSettings, ImageApiResponse, ResponsesApiResponse, TaskParams } from '../types'
 import { dataUrlToBlob, imageDataUrlToPngBlob, maskDataUrlToPngBlob } from './canvasImage'
 import { buildApiUrl, isApiProxyAvailable, readClientDevProxyConfig } from './devProxy'
 
@@ -317,6 +317,19 @@ export interface CallApiResult {
   quotaRemaining?: number
 }
 
+export interface ManagedKeyQuotaResult {
+  name: string
+  keyPrefix: string
+  channelName: string
+  model: string
+  apiMode: ApiMode
+  quotaTotal: number
+  quotaRemaining: number
+  enabled: boolean
+  channelEnabled: boolean
+  lastUsedAt: string | null
+}
+
 function parseResponsesImageResults(payload: ResponsesApiResponse, fallbackMime: string): Array<{
   image: string
   actualParams?: Partial<TaskParams>
@@ -381,6 +394,62 @@ export async function callImageApi(opts: CallApiOptions): Promise<CallApiResult>
   return opts.settings.apiMode === 'responses'
     ? callResponsesImageApi(opts)
     : callImagesApi(opts)
+}
+
+export async function fetchManagedKeyQuota(
+  settings: Pick<AppSettings, 'managedKey' | 'timeout'>,
+): Promise<ManagedKeyQuotaResult> {
+  const managedKey = settings.managedKey.trim()
+  if (!managedKey) throw new Error('请先填写托管 Key')
+
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), settings.timeout * 1000)
+
+  try {
+    const response = await fetchWithFriendlyErrors('/api/managed/quota', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store, no-cache, max-age=0',
+        Pragma: 'no-cache',
+      },
+      cache: 'no-store',
+      body: JSON.stringify({ managedKey }),
+      signal: controller.signal,
+    }, {
+      operation: '托管 Key 剩余额度查询',
+      timeoutSeconds: settings.timeout,
+      failureReasons: [
+        '当前部署没有启动内置后端，或 Node 后端服务不可用',
+        '反向代理没有把 /api/managed/quota 转发到当前应用后端',
+        '服务器重启、网络异常，或浏览器/平台中断了当前请求',
+      ],
+    })
+
+    if (!response.ok) {
+      throw new Error(await getApiErrorMessage(response))
+    }
+
+    const payload = await response.json() as Partial<ManagedKeyQuotaResult>
+    if (typeof payload.quotaRemaining !== 'number' || typeof payload.quotaTotal !== 'number') {
+      throw new Error('托管后端未返回额度信息')
+    }
+
+    return {
+      name: typeof payload.name === 'string' ? payload.name : '',
+      keyPrefix: typeof payload.keyPrefix === 'string' ? payload.keyPrefix : '',
+      channelName: typeof payload.channelName === 'string' ? payload.channelName : '',
+      model: typeof payload.model === 'string' ? payload.model : '',
+      apiMode: payload.apiMode === 'responses' ? 'responses' : 'images',
+      quotaTotal: payload.quotaTotal,
+      quotaRemaining: payload.quotaRemaining,
+      enabled: Boolean(payload.enabled),
+      channelEnabled: Boolean(payload.channelEnabled),
+      lastUsedAt: typeof payload.lastUsedAt === 'string' ? payload.lastUsedAt : null,
+    }
+  } finally {
+    clearTimeout(timeoutId)
+  }
 }
 
 async function callManagedImageApi(opts: CallApiOptions): Promise<CallApiResult> {

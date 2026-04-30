@@ -473,6 +473,42 @@ describe('backend admin HTTP API', () => {
     expect(logsResponse.text).not.toContain('sk-managed-secret')
   })
 
+  it('returns current managed key quota without exposing upstream secrets', async () => {
+    const channelResponse = await createChannel({ upstreamApiKey: 'sk-quota-secret' })
+    const createResponse = await createManagedKey(channelResponse.json.id, { quotaTotal: 4 })
+
+    const quotaResponse = await callApp({
+      method: 'POST',
+      url: '/api/managed/quota',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ managedKey: createResponse.json.managedKey }),
+    })
+
+    expect(quotaResponse.status).toBe(200)
+    expect(quotaResponse.json).toMatchObject({
+      name: 'managed key',
+      channelName: 'primary channel',
+      model: 'gpt-image-2',
+      apiMode: 'images',
+      quotaRemaining: 4,
+      quotaTotal: 4,
+      enabled: true,
+      channelEnabled: true,
+    })
+    expect(quotaResponse.text).not.toContain('sk-quota-secret')
+    expect(quotaResponse.text).not.toContain('https://api.example.com')
+
+    const invalidQuotaResponse = await callApp({
+      method: 'POST',
+      url: '/api/managed/quota',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ managedKey: 'mgk_invalid' }),
+    })
+
+    expect(invalidQuotaResponse.status).toBe(401)
+    expect(invalidQuotaResponse.json.error.code).toBe('invalid_managed_key')
+  })
+
   it('proxies allowed API paths without duplicating /v1 in Docker runtime mode', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"ok":true}', {
       status: 200,

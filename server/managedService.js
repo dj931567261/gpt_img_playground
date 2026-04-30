@@ -17,13 +17,22 @@ function sanitizeLogErrorMessage(apiError, secrets) {
   return safeLines.join('\n').trim() || '上游请求失败，详情已从请求日志中脱敏'
 }
 
-export async function generateManagedImage(db, request, options = {}) {
+function requireManagedKey(request) {
   if (!request || typeof request !== 'object') {
     throw new ApiError('invalid_request', '请求体必须是 JSON 对象', 400)
   }
 
   const managedKey = typeof request.managedKey === 'string' ? request.managedKey.trim() : ''
   if (!managedKey) throw new ApiError('invalid_managed_key', '托管 Key 无效', 401)
+  return managedKey
+}
+
+export function inspectManagedKeyQuota(db, request) {
+  return db.getManagedKeyQuota(requireManagedKey(request))
+}
+
+export async function generateManagedImage(db, request, options = {}) {
+  const managedKey = requireManagedKey(request)
 
   const prompt = typeof request.prompt === 'string' ? request.prompt : ''
   const params = request.params && typeof request.params === 'object' ? request.params : {}

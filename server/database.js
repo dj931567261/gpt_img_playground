@@ -108,6 +108,23 @@ function publicManagedKey(row) {
   return safeKey
 }
 
+function publicManagedKeyQuota(row) {
+  const key = rowToManagedKey(row)
+  if (!key) return null
+  return {
+    name: key.name,
+    keyPrefix: key.keyPrefix,
+    channelName: key.channelName,
+    model: key.model,
+    apiMode: key.apiMode,
+    quotaTotal: key.quotaTotal,
+    quotaRemaining: key.quotaRemaining,
+    enabled: key.enabled,
+    channelEnabled: key.channelEnabled,
+    lastUsedAt: key.lastUsedAt,
+  }
+}
+
 function assertNoManagedKeyUpstreamConfig(input) {
   const forbiddenFields = [
     'upstreamApiUrl',
@@ -393,6 +410,16 @@ export class ManagedDatabase {
     )
   }
 
+  getManagedKeyByHashInternal(keyHash) {
+    return this.selectOne(
+      `SELECT ${managedKeySelectClause()}
+       FROM managed_keys k
+       LEFT JOIN upstream_channels c ON c.id = k.channel_id
+       WHERE k.key_hash = ?`,
+      [keyHash],
+    )
+  }
+
   createUpstreamChannel(input) {
     input = requireObjectInput(input)
     const name = normalizeRequiredString(input.name, '请填写渠道名称')
@@ -619,17 +646,17 @@ export class ManagedDatabase {
     return this.updateManagedKey(id, { enabled: false })
   }
 
+  getManagedKeyQuota(managedKey) {
+    const row = this.getManagedKeyByHashInternal(hashManagedKey(managedKey))
+    if (!row) throw new ApiError('invalid_managed_key', '托管 Key 无效', 401)
+    return publicManagedKeyQuota(row)
+  }
+
   consumeQuota(managedKey, cost) {
     const keyHash = hashManagedKey(managedKey)
     const quotaCost = toPositiveInt(cost, 1)
     const consumed = this.transaction(() => {
-      const row = this.selectOne(
-        `SELECT ${managedKeySelectClause()}
-         FROM managed_keys k
-         LEFT JOIN upstream_channels c ON c.id = k.channel_id
-         WHERE k.key_hash = ?`,
-        [keyHash],
-      )
+      const row = this.getManagedKeyByHashInternal(keyHash)
       if (!row) throw new ApiError('invalid_managed_key', '托管 Key 无效', 401)
       const managedKeyRecord = rowToManagedKey(row)
       if (!row.enabled) {
