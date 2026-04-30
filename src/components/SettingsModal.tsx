@@ -24,19 +24,24 @@ export default function SettingsModal() {
 
   useEffect(() => {
     if (showSettings) {
-      setDraft(apiProxyAvailable ? settings : { ...settings, apiProxy: false })
+      const nextSettings = { ...DEFAULT_SETTINGS, ...settings }
+      setDraft(apiProxyAvailable ? nextSettings : { ...nextSettings, apiProxy: false })
       setTimeoutInput(String(settings.timeout))
     }
   }, [apiProxyAvailable, showSettings, settings])
 
   const commitSettings = (nextDraft: AppSettings) => {
+    const generationMode = nextDraft.generationMode === 'managed' ? 'managed' : DEFAULT_SETTINGS.generationMode
     const apiMode = nextDraft.apiMode === 'responses' ? 'responses' : DEFAULT_SETTINGS.apiMode
     const defaultModel = getDefaultModelForMode(apiMode)
     const normalizedDraft = {
+      ...DEFAULT_SETTINGS,
       ...nextDraft,
+      generationMode,
       apiMode,
       baseUrl: normalizeBaseUrl(nextDraft.baseUrl.trim() || DEFAULT_SETTINGS.baseUrl),
       apiKey: nextDraft.apiKey,
+      managedKey: nextDraft.managedKey.trim(),
       apiProxy: apiProxyAvailable ? nextDraft.apiProxy : false,
       model: nextDraft.model.trim() || defaultModel,
       timeout: Number(nextDraft.timeout) || DEFAULT_SETTINGS.timeout,
@@ -115,6 +120,29 @@ export default function SettingsModal() {
               API 配置
             </h4>
             <div className="space-y-4">
+              <label className="block">
+                <span className="block text-xs text-gray-500 dark:text-gray-400 mb-1">生图方式</span>
+                <Select
+                  value={draft.generationMode ?? DEFAULT_SETTINGS.generationMode}
+                  onChange={(value) => {
+                    const generationMode = value as AppSettings['generationMode']
+                    const nextDraft = { ...draft, generationMode }
+                    setDraft(nextDraft)
+                    commitSettings(nextDraft)
+                  }}
+                  options={[
+                    { label: '自定义 API 配置', value: 'custom' },
+                    { label: '托管 Key 模式', value: 'managed' },
+                  ]}
+                  className="w-full rounded-xl border border-gray-200/70 bg-white/60 px-3 py-2 text-sm text-gray-700 outline-none transition focus:border-blue-300 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-gray-200 dark:focus:border-blue-500/50"
+                />
+                <div data-selectable-text className="mt-1 text-[10px] text-gray-400 dark:text-gray-500">
+                  托管模式只需要填写业务 Key；真实上游 API 配置由后端管理，不会暴露到浏览器。
+                </div>
+              </label>
+
+              {draft.generationMode === 'custom' ? (
+                <>
               <label className="block">
                 <div className="mb-1 flex items-center justify-between">
                   <span className="block text-xs text-gray-500 dark:text-gray-400">API URL</span>
@@ -260,6 +288,23 @@ export default function SettingsModal() {
                   )}
                 </div>
               </label>
+                </>
+              ) : (
+                <label className="block">
+                  <span className="block text-xs text-gray-500 dark:text-gray-400 mb-1">托管 Key</span>
+                  <input
+                    value={draft.managedKey}
+                    onChange={(e) => setDraft((prev) => ({ ...prev, managedKey: e.target.value }))}
+                    onBlur={(e) => commitSettings({ ...draft, managedKey: e.target.value })}
+                    type="password"
+                    placeholder="mgk_..."
+                    className="w-full rounded-xl border border-gray-200/70 bg-white/60 px-3 py-2 text-sm text-gray-700 outline-none transition focus:border-blue-300 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-gray-200 dark:focus:border-blue-500/50"
+                  />
+                  <div data-selectable-text className="mt-1 text-[10px] text-gray-400 dark:text-gray-500">
+                    仅保存业务 Key；服务器不会向浏览器返回真实上游 API Key。
+                  </div>
+                </label>
+              )}
 
               <label className="block">
                 <span className="block text-xs text-gray-500 dark:text-gray-400 mb-1">请求超时 (秒)</span>

@@ -74,4 +74,20 @@ describe('mask draft lifecycle in store actions', () => {
 
     expect(useStore.getState().maskDraft).toBeNull()
   })
+
+  it('requires a managed key before submitting in managed mode', async () => {
+    const showToast = vi.fn()
+    useStore.setState({
+      settings: { ...DEFAULT_SETTINGS, generationMode: 'managed', apiKey: '', managedKey: '' },
+      prompt: 'prompt',
+      showSettings: false,
+      showToast,
+    })
+
+    await submitTask()
+
+    expect(showToast).toHaveBeenCalledWith('请先在设置中填写托管 Key', 'error')
+    expect(useStore.getState().showSettings).toBe(true)
+    expect(useStore.getState().tasks).toEqual([])
+  })
 })

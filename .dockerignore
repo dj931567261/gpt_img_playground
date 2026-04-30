@@ -1,7 +1,14 @@
 node_modules
 dist
 .git
+.agents
+.claude
+.codex
+.trellis
+.env*
 .gitignore
 *.md
 Dockerfile
 .dockerignore
+server/*.test.js
+server/**/*.test.js

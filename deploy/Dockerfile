@@ -13,17 +13,23 @@ COPY . .
 RUN npm run build
 
 # ---- Production stage ----
-FROM nginx:alpine
+FROM node:20-alpine
 
 ENV HOST=0.0.0.0
 ENV PORT=80
-ENV API_URL=https://api.openai.com
+ENV API_URL=https://api.openai.com/v1
 ENV ENABLE_API_PROXY=false
+ENV ADMIN_TOKEN=change-me
+ENV DATA_DIR=/data
 
-COPY --from=build /app/dist /usr/share/nginx/html
-COPY deploy/nginx.conf /etc/nginx/templates/default.conf.template
-COPY --chmod=755 deploy/inject-api-url.sh /docker-entrypoint.d/40-inject-api-url.sh
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+
+COPY --from=build /app/dist ./dist
+COPY server ./server
 
 EXPOSE 80
 
-CMD ["nginx", "-g", "daemon off;"]
+CMD ["node", "server/index.js"]

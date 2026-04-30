@@ -188,4 +188,57 @@ describe('callImageApi', () => {
       inputImageDataUrls: [],
     })).rejects.toThrow(/API 返回错误（HTTP 401 Unauthorized）[\s\S]*Invalid API key[\s\S]*API Key/)
   })
+
+  it('routes managed mode generation through same-origin backend without upstream secrets', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      images: ['data:image/png;base64,aW1hZ2U='],
+      quotaRemaining: 9,
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+
+    const result = await callImageApi({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        generationMode: 'managed',
+        managedKey: 'mgk_test',
+        apiKey: 'sk-should-not-be-sent',
+        baseUrl: 'https://api.example.com/v1',
+      },
+      prompt: 'prompt',
+      params: { ...DEFAULT_PARAMS },
+      inputImageDataUrls: [],
+    })
+
+    const request = fetchMock.mock.calls[0]
+    expect(request[0]).toBe('/api/managed/generate')
+    const body = JSON.parse(String((request[1] as RequestInit).body))
+    expect(body).toMatchObject({
+      managedKey: 'mgk_test',
+      prompt: 'prompt',
+      params: DEFAULT_PARAMS,
+      inputImageDataUrls: [],
+      maskDataUrl: null,
+    })
+    expect(JSON.stringify(body)).not.toContain('sk-should-not-be-sent')
+    expect(JSON.stringify(body)).not.toContain('https://api.example.com')
+    expect(result.quotaRemaining).toBe(9)
+  })
+
+  it('shows managed backend troubleshooting hints when managed mode cannot reach backend', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Failed to fetch'))
+
+    await expect(callImageApi({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        generationMode: 'managed',
+        managedKey: 'mgk_test',
+        timeout: 10,
+      },
+      prompt: 'prompt',
+      params: { ...DEFAULT_PARAMS },
+      inputImageDataUrls: [],
+    })).rejects.toThrow(/托管模式生成请求没有收到响应[\s\S]*内置后端[\s\S]*\/api\/managed\/generate/)
+  })
 })

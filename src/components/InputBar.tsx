@@ -146,7 +146,11 @@ export default function InputBar() {
   const dragCounter = useRef(0)
   const isMobile = useIsMobile()
 
-  const canSubmit = prompt.trim() && settings.apiKey
+  const isManagedMode = settings.generationMode === 'managed'
+  const hasGenerationCredential = isManagedMode ? Boolean(settings.managedKey.trim()) : Boolean(settings.apiKey)
+  const canSubmit = Boolean(prompt.trim() && hasGenerationCredential)
+  const isCustomResponsesMode = !isManagedMode && settings.apiMode === 'responses'
+  const isCustomCodexCliMode = !isManagedMode && settings.codexCli
   const atImageLimit = inputImages.length >= API_MAX_IMAGES
   const maskTargetImage = maskDraft
     ? inputImages.find((img) => img.id === maskDraft.targetImageId) ?? null
@@ -166,16 +170,16 @@ export default function InputBar() {
   }, [params.n])
 
   useEffect(() => {
-    if (settings.apiMode === 'responses' && params.moderation !== 'auto') {
+    if (isCustomResponsesMode && params.moderation !== 'auto') {
       setParams({ moderation: 'auto' })
     }
-  }, [params.moderation, settings.apiMode, setParams])
+  }, [isCustomResponsesMode, params.moderation, setParams])
 
   useEffect(() => {
-    if (settings.codexCli && params.quality !== 'auto') {
+    if (isCustomCodexCliMode && params.quality !== 'auto') {
       setParams({ quality: 'auto' })
     }
-  }, [params.quality, settings.codexCli, setParams])
+  }, [isCustomCodexCliMode, params.quality, setParams])
 
   useEffect(() => () => {
     if (compressionHintTimerRef.current != null) {
@@ -238,7 +242,7 @@ export default function InputBar() {
   }, [nInput, params.n, setParams])
 
   const showModerationHint = () => {
-    if (settings.apiMode === 'responses') setModerationHintVisible(true)
+    if (isCustomResponsesMode) setModerationHintVisible(true)
   }
 
   const hideModerationHint = () => {
@@ -254,7 +258,7 @@ export default function InputBar() {
   }
 
   const startModerationHintTouch = () => {
-    if (settings.apiMode !== 'responses') return
+    if (!isCustomResponsesMode) return
     moderationHintTimerRef.current = window.setTimeout(() => {
       setModerationHintVisible(true)
       moderationHintTimerRef.current = null
@@ -283,7 +287,7 @@ export default function InputBar() {
   }
 
   const showQualityHint = () => {
-    if (settings.codexCli) setQualityHintVisible(true)
+    if (isCustomCodexCliMode) setQualityHintVisible(true)
   }
 
   const hideQualityHint = () => {
@@ -299,7 +303,7 @@ export default function InputBar() {
   }
 
   const startQualityHintTouch = () => {
-    if (!settings.codexCli) return
+    if (!isCustomCodexCliMode) return
     qualityHintTimerRef.current = window.setTimeout(() => {
       setQualityHintVisible(true)
       qualityHintTimerRef.current = null
@@ -848,9 +852,9 @@ export default function InputBar() {
       >
         <span className="text-gray-400 dark:text-gray-500 ml-1">质量</span>
         <Select
-          value={settings.codexCli ? 'auto' : params.quality}
+          value={isCustomCodexCliMode ? 'auto' : params.quality}
           onChange={(val) => {
-            if (!settings.codexCli) setParams({ quality: val as any })
+            if (!isCustomCodexCliMode) setParams({ quality: val as any })
           }}
           options={[
             { label: 'auto', value: 'auto' },
@@ -858,13 +862,13 @@ export default function InputBar() {
             { label: 'medium', value: 'medium' },
             { label: 'high', value: 'high' },
           ]}
-          disabled={settings.codexCli}
-          className={settings.codexCli
+          disabled={isCustomCodexCliMode}
+          className={isCustomCodexCliMode
             ? 'px-3 py-1.5 rounded-xl border border-gray-200/60 dark:border-white/[0.08] bg-gray-100/50 dark:bg-white/[0.05] opacity-50 cursor-not-allowed text-xs transition-all duration-200 shadow-sm'
             : selectClass}
         />
         <ButtonTooltip
-          visible={settings.codexCli && qualityHintVisible}
+          visible={isCustomCodexCliMode && qualityHintVisible}
           text="Codex CLI 不支持质量参数"
         />
       </label>
@@ -922,21 +926,21 @@ export default function InputBar() {
       >
         <span className="text-gray-400 dark:text-gray-500 ml-1">审核</span>
         <Select
-          value={settings.apiMode === 'responses' ? 'auto' : params.moderation}
+          value={isCustomResponsesMode ? 'auto' : params.moderation}
           onChange={(val) => {
-            if (settings.apiMode !== 'responses') setParams({ moderation: val as any })
+            if (!isCustomResponsesMode) setParams({ moderation: val as any })
           }}
           options={[
             { label: 'auto', value: 'auto' },
             { label: 'low', value: 'low' },
           ]}
-          disabled={settings.apiMode === 'responses'}
-          className={settings.apiMode === 'responses'
+          disabled={isCustomResponsesMode}
+          className={isCustomResponsesMode
             ? 'px-3 py-1.5 rounded-xl border border-gray-200/60 dark:border-white/[0.08] bg-gray-100/50 dark:bg-white/[0.05] opacity-50 cursor-not-allowed text-xs transition-all duration-200 shadow-sm'
             : selectClass}
         />
         <ButtonTooltip
-          visible={settings.apiMode === 'responses' && moderationHintVisible}
+          visible={isCustomResponsesMode && moderationHintVisible}
           text="Responses API 不支持审核参数"
         />
       </label>
@@ -1131,16 +1135,16 @@ export default function InputBar() {
                   onMouseEnter={() => setSubmitHover(true)}
                   onMouseLeave={() => setSubmitHover(false)}
                 >
-                  <ButtonTooltip visible={!settings.apiKey && submitHover} text="尚未完成 API 配置，请在右上角设置中进行" />
+                  <ButtonTooltip visible={!hasGenerationCredential && submitHover} text="尚未完成生图配置，请在右上角设置中进行" />
                   <button
-                    onClick={() => settings.apiKey ? submitTask() : setShowSettings(true)}
-                    disabled={settings.apiKey ? !canSubmit : false}
+                    onClick={() => hasGenerationCredential ? submitTask() : setShowSettings(true)}
+                    disabled={hasGenerationCredential ? !canSubmit : false}
                     className={`p-2.5 rounded-xl transition-all shadow-sm hover:shadow ${
-                      !settings.apiKey
+                      !hasGenerationCredential
                         ? 'bg-gray-300 dark:bg-white/[0.06] text-white cursor-pointer'
                         : 'bg-blue-500 text-white hover:bg-blue-600 disabled:bg-gray-300 dark:disabled:bg-white/[0.04] disabled:opacity-50 disabled:cursor-not-allowed'
                     }`}
-                    title={settings.apiKey ? (maskDraft ? '遮罩编辑 (Ctrl+Enter)' : '生成 (Ctrl+Enter)') : '请先配置 API'}
+                    title={hasGenerationCredential ? (maskDraft ? '遮罩编辑 (Ctrl+Enter)' : '生成 (Ctrl+Enter)') : '请先配置生图方式'}
                   >
                     <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 7l5 5m0 0l-5 5m5-5H6" />
@@ -1185,12 +1189,12 @@ export default function InputBar() {
                   onMouseEnter={() => setSubmitHover(true)}
                   onMouseLeave={() => setSubmitHover(false)}
                 >
-                  <ButtonTooltip visible={!settings.apiKey && submitHover} text="尚未完成 API 配置，请在右上角设置中进行" />
+                  <ButtonTooltip visible={!hasGenerationCredential && submitHover} text="尚未完成生图配置，请在右上角设置中进行" />
                   <button
-                    onClick={() => settings.apiKey ? submitTask() : setShowSettings(true)}
-                    disabled={settings.apiKey ? !canSubmit : false}
+                    onClick={() => hasGenerationCredential ? submitTask() : setShowSettings(true)}
+                    disabled={hasGenerationCredential ? !canSubmit : false}
                     className={`w-full flex items-center justify-center gap-2 py-2.5 rounded-xl text-sm font-medium transition-all shadow-sm ${
-                      !settings.apiKey
+                      !hasGenerationCredential
                         ? 'bg-gray-300 dark:bg-white/[0.06] text-white cursor-pointer'
                         : 'bg-blue-500 text-white hover:bg-blue-600 disabled:bg-gray-300 dark:disabled:bg-white/[0.04] disabled:opacity-50 disabled:cursor-not-allowed'
                     }`}

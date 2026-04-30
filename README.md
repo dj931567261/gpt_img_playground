@@ -124,13 +124,22 @@ VITE_DEFAULT_API_URL=https://api.openai.com/v1
 <details>
 <summary><strong>🐳 方式二：Docker 部署</strong></summary>
 
-项目已将镜像发布至 GitHub Container Registry。你可以通过环境变量 `API_URL` 注入默认的 API 节点，也可以通过 `HOST`、`PORT` 指定容器内 nginx 的监听地址，默认值为 `0.0.0.0:80`。
+项目已将镜像发布至 GitHub Container Registry。Docker 镜像内置 Node 后端：
+
+- 提供前端静态资源与 `/api/*` 接口；
+- 支持托管 Key 模式，SQLite 数据库默认写入 `/data/app.db`；
+- `/admin` 提供简单后台，使用 `ADMIN_TOKEN` 鉴权；
+- 生成图片仍只返回浏览器并写入浏览器 IndexedDB，服务器只保存脱敏请求日志。
+
+你可以通过环境变量 `API_URL` 注入默认 API 节点，也可以通过 `HOST`、`PORT` 指定容器监听地址，默认值为 `0.0.0.0:80`。
 
 **使用 Docker CLI：**
 
 ```bash
 docker run -d -p 8080:80 \
   -e API_URL=https://api.openai.com/v1 \
+  -e ADMIN_TOKEN=change-me \
+  -v "$PWD/data:/data" \
   ghcr.io/dj931567261/gpt_img_playground:latest
 ```
 
@@ -141,6 +150,8 @@ docker run -d --network host \
   -e HOST=0.0.0.0 \
   -e PORT=28080 \
   -e API_URL=https://api.openai.com/v1 \
+  -e ADMIN_TOKEN=change-me \
+  -v "$PWD/data:/data" \
   ghcr.io/dj931567261/gpt_img_playground:latest
 ```
 
@@ -152,16 +163,20 @@ services:
     image: ghcr.io/dj931567261/gpt_img_playground:latest
     environment:
       - API_URL=https://api.openai.com/v1
+      - ADMIN_TOKEN=change-me
+      - DATA_DIR=/data
     ports:
       - "8080:80"
+    volumes:
+      - ./data:/data
     restart: unless-stopped
 ```
 
-浏览器访问 `http://localhost:8080`，在页面右上角设置中填入 API Key 即可使用。
+浏览器访问 `http://localhost:8080`，在页面右上角设置中选择 **自定义 API 配置** 或 **托管 Key 模式** 即可使用。后台地址为 `http://localhost:8080/admin`。
 
-如果你的 API 节点没有放开浏览器跨域，可以用环境变量 `ENABLE_API_PROXY=true` 开启容器内 Nginx 代理。开启后，设置面板才会展示 **API 代理** 开关；用户启用该开关后，浏览器会请求同源的 `/api-proxy/`，由容器内 Nginx 转发到部署端配置的 `API_URL`。
+如果你的 API 节点没有放开浏览器跨域，可以用环境变量 `ENABLE_API_PROXY=true` 开启容器内同源代理。开启后，设置面板才会展示 **API 代理** 开关；用户启用该开关后，浏览器会请求同源的 `/api-proxy/`，由容器内 Node 后端转发到部署端配置的 `API_URL`。
 
-⚠️ **安全警告**：开启 `ENABLE_API_PROXY=true` 后，任何人都能将你的服务器作为代理来请求目标 API。虽然请求本身仍需携带有效的 API Key 才能成功，但这可能会消耗你的服务器带宽。如果目标 API 是内网服务或基于 IP 白名单免密访问，则存在被未经授权调用的风险。建议仅在本地开发或有访问控制（如 IP 白名单、前置认证机制等）的环境中开启此功能。
+⚠️ **安全警告**：请把 `ADMIN_TOKEN` 改成强随机值，并在生产环境用反向代理鉴权、IP 白名单等方式保护 `/admin`。开启 `ENABLE_API_PROXY=true` 后，任何人都能将你的服务器作为代理来请求目标 API。虽然请求本身仍需携带有效的 API Key 才能成功，但这可能会消耗你的服务器带宽。如果目标 API 是内网服务或基于 IP 白名单免密访问，则存在被未经授权调用的风险。建议仅在本地开发或有访问控制的环境中开启此功能。
 
 如果使用 bridge 网络并修改了容器内 `PORT`，需要同步调整端口映射，例如 `PORT=28080` 时使用 `"8080:28080"`。使用 host 网络时不要配置 `ports`。
 
@@ -212,7 +227,7 @@ docker compose up -d
 
    这样浏览器看到的是同源请求，实际跨域请求发生在 Vite 开发服务器这一侧，从而绕开浏览器 CORS 限制。
 
-   注意：这个开发代理只在 `npm run dev` 启动的 Vite 开发服务器中生效。它不会打包进静态产物，也不会在 Vercel、GitHub Pages 或普通 Nginx 静态部署中生效。Docker 镜像内置了 Nginx 代理，可以通过环境变量 `ENABLE_API_PROXY=true` 开启（默认关闭）。
+   注意：这个开发代理只在 `npm run dev` 启动的 Vite 开发服务器中生效。它不会打包进静态产物，也不会在 Vercel、GitHub Pages 或普通 Nginx 静态部署中生效。Docker 镜像内置 Node 后端代理，可以通过环境变量 `ENABLE_API_PROXY=true` 开启（默认关闭）。
 
    先复制示例配置：
    ```bash
@@ -256,6 +271,9 @@ docker compose up -d
 
 点击页面右上角的设置图标，你可以随时更改 API 相关的配置。
 
+- **生图方式**：
+  - **自定义 API 配置**：浏览器按原有方式直连或通过同源代理调用上游接口。
+  - **托管 Key 模式**：浏览器只提交业务 Key 和生图参数到 `/api/managed/generate`，真实上游 API URL、API Key、模型和接口模式由后端 SQLite 配置管理。
 - **Images API**：调用 `/v1/images/generations` 和 `/v1/images/edits`，模型需要填写 GPT Image 模型，例如 `gpt-image-2`。
 - **Responses API**：调用 `/v1/responses` 并使用 `image_generation` 工具，模型需要填写支持该工具的文本模型，例如 `gpt-5.5`。
 - **API 代理**：开启后，浏览器会请求同源的 `/api-proxy/` 路径，再由当前后端转发到真实 API，用于绕开浏览器 CORS 限制。代理目标由部署端配置决定，例如 Docker 中的 `API_URL` 或本地开发的 `dev-proxy.config.json`。
@@ -266,6 +284,7 @@ docker compose up -d
 应用支持通过 URL 查询参数快速填充配置，非常适合书签或分享给他人使用：
 - `?apiUrl=https://你的代理地址.com`
 - `?apiKey=sk-xxxx`
+- `?generationMode=managed&managedKey=mgk_xxxx`
 - `?apiMode=images` 或 `?apiMode=responses`，未传时默认使用 `images`
 - `?codexCli=true` 或 `?codexCli=false`，未传时默认开启，仅 `false` 会关闭 Codex CLI 模式
 

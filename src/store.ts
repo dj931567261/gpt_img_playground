@@ -136,8 +136,14 @@ export const useStore = create<AppState>()(
       settings: { ...DEFAULT_SETTINGS },
       setSettings: (s) => set((st) => ({
         settings: {
+          ...DEFAULT_SETTINGS,
           ...st.settings,
           ...s,
+          generationMode:
+            s.generationMode === 'managed' || s.generationMode === 'custom'
+              ? s.generationMode
+              : st.settings.generationMode ?? DEFAULT_SETTINGS.generationMode,
+          managedKey: s.managedKey ?? st.settings.managedKey ?? DEFAULT_SETTINGS.managedKey,
           apiMode:
             s.apiMode === 'images' || s.apiMode === 'responses'
               ? s.apiMode
@@ -268,6 +274,23 @@ export const useStore = create<AppState>()(
     }),
     {
       name: 'gpt-image-playground',
+      merge: (persisted, current) => {
+        const persistedState = persisted as Partial<AppState> | undefined
+        return {
+          ...current,
+          ...persistedState,
+          settings: {
+            ...DEFAULT_SETTINGS,
+            ...current.settings,
+            ...(persistedState?.settings ?? {}),
+          },
+          params: {
+            ...DEFAULT_PARAMS,
+            ...current.params,
+            ...(persistedState?.params ?? {}),
+          },
+        }
+      },
       partialize: (state) => ({
         settings: state.settings,
         params: state.params,
@@ -311,7 +334,10 @@ function normalizeParamsForSettings(params: TaskParams, settings: AppSettings): 
   return {
     ...params,
     size: normalizeImageSize(params.size) || DEFAULT_PARAMS.size,
-    quality: settings.codexCli ? DEFAULT_PARAMS.quality : params.quality,
+    quality:
+      settings.generationMode !== 'managed' && settings.codexCli
+        ? DEFAULT_PARAMS.quality
+        : params.quality,
   }
 }
 
@@ -344,8 +370,13 @@ export async function submitTask(options: { allowFullMask?: boolean } = {}) {
   const { settings, prompt, inputImages, maskDraft, params, showToast, setConfirmDialog } =
     useStore.getState()
 
-  if (!settings.apiKey) {
-    showToast('请先在设置中配置 API Key', 'error')
+  if (settings.generationMode === 'managed' ? !settings.managedKey.trim() : !settings.apiKey) {
+    showToast(
+      settings.generationMode === 'managed'
+        ? '请先在设置中填写托管 Key'
+        : '请先在设置中配置 API Key',
+      'error',
+    )
     useStore.getState().setShowSettings(true)
     return
   }
@@ -469,7 +500,7 @@ async function executeTask(taskId: string) {
       (revisedPrompt) => revisedPrompt?.trim() && revisedPrompt.trim() !== task.prompt.trim(),
     )
     const hasRevisedPromptValue = result.revisedPrompts?.some((revisedPrompt) => revisedPrompt?.trim())
-    if (!settings.codexCli) {
+    if (settings.generationMode !== 'managed' && !settings.codexCli) {
       if (promptWasRevised) {
         showCodexCliPrompt()
       } else if (!hasRevisedPromptValue) {
@@ -488,7 +519,12 @@ async function executeTask(taskId: string) {
       elapsed: Date.now() - task.createdAt,
     })
 
-    useStore.getState().showToast(`生成完成，共 ${outputIds.length} 张图片`, 'success')
+    useStore.getState().showToast(
+      result.quotaRemaining == null
+        ? `生成完成，共 ${outputIds.length} 张图片`
+        : `生成完成，共 ${outputIds.length} 张图片，托管 Key 剩余额度 ${result.quotaRemaining}`,
+      'success',
+    )
     const currentMask = useStore.getState().maskDraft
     if (
       maskDataUrl &&

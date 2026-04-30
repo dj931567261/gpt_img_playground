@@ -1,10 +1,13 @@
 // ===== 设置 =====
 
 export type ApiMode = 'images' | 'responses'
+export type GenerationMode = 'custom' | 'managed'
 
 export interface AppSettings {
+  generationMode: GenerationMode
   baseUrl: string
   apiKey: string
+  managedKey: string
   model: string
   timeout: number
   apiMode: ApiMode
@@ -17,8 +20,10 @@ export const DEFAULT_IMAGES_MODEL = 'gpt-image-2'
 export const DEFAULT_RESPONSES_MODEL = 'gpt-5.5'
 
 export const DEFAULT_SETTINGS: AppSettings = {
+  generationMode: 'custom',
   baseUrl: DEFAULT_BASE_URL,
   apiKey: '',
+  managedKey: '',
   model: DEFAULT_IMAGES_MODEL,
   timeout: 300,
   apiMode: 'images',

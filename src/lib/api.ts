@@ -96,6 +96,7 @@ function formatFetchFailureMessage(
     url: string
     timeoutSeconds?: number
     useApiProxy?: boolean
+    failureReasons?: string[]
   },
 ): string {
   const originalMessage = getErrorMessage(error)
@@ -112,7 +113,7 @@ function formatFetchFailureMessage(
     ].join('\n')
   }
 
-  const possibleReasons =
+  const possibleReasons = context.failureReasons ?? (
     context.useApiProxy === undefined
       ? [
           '图片临时 URL 已过期或不可访问',
@@ -131,6 +132,7 @@ function formatFetchFailureMessage(
             'HTTPS 页面请求了 HTTP 接口，被浏览器拦截',
             '如当前部署提供 API 代理，可在设置中开启“API 代理”后重试',
           ]
+  )
 
   return [
     `${context.operation}请求没有收到响应。浏览器只返回了网络层错误，无法读取服务端具体响应。`,
@@ -148,6 +150,7 @@ async function fetchWithFriendlyErrors(
     operation: string
     timeoutSeconds?: number
     useApiProxy?: boolean
+    failureReasons?: string[]
   },
 ): Promise<Response> {
   try {
@@ -310,6 +313,8 @@ export interface CallApiResult {
   actualParamsList?: Array<Partial<TaskParams> | undefined>
   /** 每张图片对应的 API 改写提示词 */
   revisedPrompts?: Array<string | undefined>
+  /** 托管 Key 模式下的剩余额度 */
+  quotaRemaining?: number
 }
 
 function parseResponsesImageResults(payload: ResponsesApiResponse, fallbackMime: string): Array<{
@@ -369,9 +374,60 @@ function mergeActualParams(...sources: Array<Partial<TaskParams>>): Partial<Task
 }
 
 export async function callImageApi(opts: CallApiOptions): Promise<CallApiResult> {
+  if (opts.settings.generationMode === 'managed') {
+    return callManagedImageApi(opts)
+  }
+
   return opts.settings.apiMode === 'responses'
     ? callResponsesImageApi(opts)
     : callImagesApi(opts)
+}
+
+async function callManagedImageApi(opts: CallApiOptions): Promise<CallApiResult> {
+  const { settings, prompt, params, inputImageDataUrls, maskDataUrl } = opts
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), settings.timeout * 1000)
+
+  try {
+    const response = await fetchWithFriendlyErrors('/api/managed/generate', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store, no-cache, max-age=0',
+        Pragma: 'no-cache',
+      },
+      cache: 'no-store',
+      body: JSON.stringify({
+        managedKey: settings.managedKey,
+        prompt,
+        params,
+        inputImageDataUrls,
+        maskDataUrl: maskDataUrl ?? null,
+      }),
+      signal: controller.signal,
+    }, {
+      operation: '托管模式生成',
+      timeoutSeconds: settings.timeout,
+      failureReasons: [
+        '当前部署没有启动内置后端，或 Node 后端服务不可用',
+        '反向代理没有把 /api/managed/generate 转发到当前应用后端',
+        '服务器重启、网络异常，或浏览器/平台中断了当前请求',
+      ],
+    })
+
+    if (!response.ok) {
+      throw new Error(await getApiErrorMessage(response))
+    }
+
+    const payload = await response.json() as CallApiResult
+    if (!Array.isArray(payload.images) || !payload.images.length) {
+      throw new Error('托管后端未返回图片数据')
+    }
+
+    return payload
+  } finally {
+    clearTimeout(timeoutId)
+  }
 }
 
 async function callImagesApi(opts: CallApiOptions): Promise<CallApiResult> {
