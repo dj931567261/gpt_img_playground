@@ -5,11 +5,8 @@
 
 > 如有调用非本地的 HTTP API 的需求，请使用 GitHub Pages 版本或自行部署，因为 `.dev` 域名要求页面本身及其加载的资源（的来源）均为 HTTPS。
 
-**Vercel 部署版本在线体验：** 
-https://gpt-image-playground.cooksleep.dev
-
-**GitHub Pages 部署版本在线体验：**
-https://cooksleep.github.io/gpt_image_playground
+**GitHub Pages 部署版本：**
+https://dj931567261.github.io/gpt_img_playground
 
 ---
 
@@ -94,7 +91,7 @@ https://cooksleep.github.io/gpt_image_playground
 <details>
 <summary><strong>▲ 方式一：Vercel 一键部署 (推荐)</strong></summary>
 
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FCookSleep%2Fgpt_image_playground&project-name=gpt-image-playground&repository-name=gpt-image-playground)
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fdj931567261%2Fgpt_img_playground&project-name=gpt-image-playground&repository-name=gpt-image-playground)
 
 点击上方按钮后，按 Vercel 页面提示导入仓库即可。项目已包含 `vercel.json`，Vercel 会自动执行 `npm install`、`npm run build`，并将 `dist/` 作为静态输出目录。
 
@@ -134,7 +131,7 @@ VITE_DEFAULT_API_URL=https://api.openai.com/v1
 ```bash
 docker run -d -p 8080:80 \
   -e API_URL=https://api.openai.com/v1 \
-  ghcr.io/cooksleep/gpt_image_playground:latest
+  ghcr.io/dj931567261/gpt_img_playground:latest
 ```
 
 使用 host 网络并监听宿主机 `28080` 端口：
@@ -144,7 +141,7 @@ docker run -d --network host \
   -e HOST=0.0.0.0 \
   -e PORT=28080 \
   -e API_URL=https://api.openai.com/v1 \
-  ghcr.io/cooksleep/gpt_image_playground:latest
+  ghcr.io/dj931567261/gpt_img_playground:latest
 ```
 
 **使用 Docker Compose：**
@@ -152,7 +149,7 @@ docker run -d --network host \
 ```yaml
 services:
   gpt-image-playground:
-    image: ghcr.io/cooksleep/gpt_image_playground:latest
+    image: ghcr.io/dj931567261/gpt_img_playground:latest
     environment:
       - API_URL=https://api.openai.com/v1
     ports:
@@ -168,12 +165,12 @@ services:
 
 如果使用 bridge 网络并修改了容器内 `PORT`，需要同步调整端口映射，例如 `PORT=28080` 时使用 `"8080:28080"`。使用 host 网络时不要配置 `ports`。
 
-*(注：官方镜像同时提供带版本号的标签，如 `0.1.11` 或 `0.1`)*
+*(注：镜像同时提供带版本号的标签，如 `0.2.19` 或 `0.2`)*
 
 **更新说明：**
 
 - 使用 `latest` 标签时，重新拉取镜像并重启容器即可更新到最新发布版本。
-- 如果希望固定版本，建议使用明确版本号标签，例如 `ghcr.io/cooksleep/gpt_image_playground:0.2.3`。
+- 如果希望固定版本，建议使用明确版本号标签，例如 `ghcr.io/dj931567261/gpt_img_playground:0.2.3`。
 - Docker Compose 更新示例：
 
 ```bash
@@ -270,16 +267,12 @@ docker compose up -d
 - `?apiUrl=https://你的代理地址.com`
 - `?apiKey=sk-xxxx`
 - `?apiMode=images` 或 `?apiMode=responses`，未传时默认使用 `images`
-- `?codexCli=true` 或 `?codexCli=false`，未传时默认关闭，仅 `true` 会开启 Codex CLI 模式
+- `?codexCli=true` 或 `?codexCli=false`，未传时默认开启，仅 `false` 会关闭 Codex CLI 模式
 
 例如：
 - 接入 New API 聊天应用：
   ```
-  https://gpt-image-playground.cooksleep.dev?apiUrl={address}&apiKey={key}
-  ```
-
-  ```
-  https://cooksleep.github.io/gpt_image_playground?apiUrl={address}&apiKey={key}
+  https://dj931567261.github.io/gpt_img_playground?apiUrl={address}&apiKey={key}
   ```
 
 ---

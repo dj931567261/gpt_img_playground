@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useRef } from 'react'
 import { useStore, addImageFromUrl } from '../store'
-import { copyBlobToClipboard, getClipboardFailureMessage } from '../lib/clipboard'
+import { copyImageSourceToClipboard, getClipboardFailureMessage } from '../lib/clipboard'
 
 export default function ImageContextMenu() {
   const [menuInfo, setMenuInfo] = useState<{ src: string; x: number; y: number } | null>(null)
@@ -69,9 +69,7 @@ export default function ImageContextMenu() {
     e.stopPropagation()
     setMenuInfo(null)
     try {
-      const res = await fetch(menuInfo.src)
-      const blob = await res.blob()
-      await copyBlobToClipboard(blob)
+      await copyImageSourceToClipboard(menuInfo.src)
       showToast('图片已复制', 'success')
     } catch (err) {
       console.error(err)

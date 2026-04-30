@@ -42,6 +42,121 @@ function getDataUrlDecodedByteSize(dataUrl: string): number {
   return Math.max(0, Math.floor((normalized.length * 3) / 4) - padding)
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object')
+}
+
+function truncateText(value: string, maxLength = 800): string {
+  return value.length > maxLength ? `${value.slice(0, maxLength)}…` : value
+}
+
+function getErrorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message
+  if (typeof error === 'string') return error
+  return String(error)
+}
+
+function isAbortError(error: unknown): boolean {
+  return isRecord(error) && error.name === 'AbortError'
+}
+
+function extractApiErrorMessage(payload: unknown): string | null {
+  if (!isRecord(payload)) return null
+
+  const { error, message, detail, error_description: errorDescription } = payload
+  if (typeof error === 'string' && error.trim()) return error.trim()
+  if (isRecord(error) && typeof error.message === 'string' && error.message.trim()) {
+    return error.message.trim()
+  }
+  if (typeof message === 'string' && message.trim()) return message.trim()
+  if (typeof detail === 'string' && detail.trim()) return detail.trim()
+  if (typeof errorDescription === 'string' && errorDescription.trim()) {
+    return errorDescription.trim()
+  }
+
+  return null
+}
+
+function getHttpStatusHint(status: number): string {
+  if (status === 400) return '检查模型 ID、尺寸、质量、输出格式、提示词、参考图或遮罩参数是否符合接口要求。'
+  if (status === 401) return '检查 API Key 是否正确、是否过期，或代理层是否正确转发了 Authorization 请求头。'
+  if (status === 403) return '检查账号/项目权限、模型访问权限、组织限制或安全策略。'
+  if (status === 404) return '检查 API URL 是否正确包含 /v1、接口类型是否匹配，或代理路径是否正确。'
+  if (status === 408) return '请求在服务端等待超时，可以稍后重试或调大请求超时时间。'
+  if (status === 413) return '上传内容过大，请压缩参考图/遮罩，或减少输入图片数量。'
+  if (status === 429) return '触发限流或额度不足，请稍后重试，或检查账号额度与并发数量。'
+  if (status >= 500) return '服务端或上游模型服务异常，建议稍后重试；若使用代理，请检查代理日志。'
+  return ''
+}
+
+function formatFetchFailureMessage(
+  error: unknown,
+  context: {
+    operation: string
+    url: string
+    timeoutSeconds?: number
+    useApiProxy?: boolean
+  },
+): string {
+  const originalMessage = getErrorMessage(error)
+
+  if (isAbortError(error)) {
+    const timeoutText = context.timeoutSeconds
+      ? `超过 ${context.timeoutSeconds} 秒未返回`
+      : '超过设置的超时时间未返回'
+    return [
+      `请求超时：${context.operation}${timeoutText}。`,
+      `请求地址：${context.url}`,
+      '建议：稍后重试、调大设置里的请求超时，或检查接口/代理服务是否可用。',
+      `原始错误：${originalMessage}`,
+    ].join('\n')
+  }
+
+  const possibleReasons =
+    context.useApiProxy === undefined
+      ? [
+          '图片临时 URL 已过期或不可访问',
+          '图片服务器未允许浏览器跨域下载',
+          '本机网络、DNS 或 HTTPS 证书异常',
+        ]
+      : context.useApiProxy
+        ? [
+            '同源 API 代理未启动、未部署或转发失败',
+            '代理目标地址不可达，或代理服务没有正确处理 CORS/鉴权',
+            '本机网络、DNS 或 HTTPS 证书异常',
+          ]
+        : [
+            'API URL 不可访问、域名/DNS/网络异常',
+            '目标接口未允许浏览器跨域请求（CORS）',
+            'HTTPS 页面请求了 HTTP 接口，被浏览器拦截',
+            '如当前部署提供 API 代理，可在设置中开启“API 代理”后重试',
+          ]
+
+  return [
+    `${context.operation}请求没有收到响应。浏览器只返回了网络层错误，无法读取服务端具体响应。`,
+    `请求地址：${context.url}`,
+    '可能原因：',
+    ...possibleReasons.map((reason) => `- ${reason}`),
+    `原始错误：${originalMessage}`,
+  ].join('\n')
+}
+
+async function fetchWithFriendlyErrors(
+  url: string,
+  init: RequestInit,
+  context: {
+    operation: string
+    timeoutSeconds?: number
+    useApiProxy?: boolean
+  },
+): Promise<Response> {
+  try {
+    return await fetch(url, init)
+  } catch (error) {
+    throw new Error(formatFetchFailureMessage(error, { ...context, url }))
+  }
+}
+
 function assertMaxBytes(label: string, bytes: number, maxBytes: number) {
   if (bytes > maxBytes) {
     throw new Error(`${label}过大：${formatMiB(bytes)}，上限为 ${formatMiB(maxBytes)}`)
@@ -68,11 +183,20 @@ async function blobToDataUrl(blob: Blob, fallbackMime: string): Promise<string> 
   return `data:${blob.type || fallbackMime};base64,${btoa(binary)}`
 }
 
-async function fetchImageUrlAsDataUrl(url: string, fallbackMime: string, signal: AbortSignal): Promise<string> {
-  const response = await fetch(url, {
-    cache: 'no-store',
-    signal,
-  })
+async function fetchImageUrlAsDataUrl(
+  url: string,
+  fallbackMime: string,
+  signal: AbortSignal,
+  timeoutSeconds?: number,
+): Promise<string> {
+  const response = await fetchWithFriendlyErrors(
+    url,
+    {
+      cache: 'no-store',
+      signal,
+    },
+    { operation: '图片结果下载', timeoutSeconds },
+  )
 
   if (!response.ok) {
     throw new Error(`图片 URL 下载失败：HTTP ${response.status}`)
@@ -82,19 +206,34 @@ async function fetchImageUrlAsDataUrl(url: string, fallbackMime: string, signal:
 }
 
 async function getApiErrorMessage(response: Response): Promise<string> {
-  let errorMsg = `HTTP ${response.status}`
+  const statusText = response.statusText ? ` ${response.statusText}` : ''
+  const lines = [`API 返回错误（HTTP ${response.status}${statusText}）`]
+
   try {
-    const errJson = await response.json()
-    if (errJson.error?.message) errorMsg = errJson.error.message
-    else if (errJson.message) errorMsg = errJson.message
-  } catch {
-    try {
-      errorMsg = await response.text()
-    } catch {
-      /* ignore */
+    const bodyText = await response.text()
+    const trimmedBody = bodyText.trim()
+    if (trimmedBody) {
+      let apiMessage: string | null = null
+      try {
+        apiMessage = extractApiErrorMessage(JSON.parse(trimmedBody))
+      } catch {
+        /* 响应不是 JSON 时保留原始文本 */
+      }
+
+      if (apiMessage) {
+        lines.push(`原因：${apiMessage}`)
+      } else {
+        lines.push(`响应内容：${truncateText(trimmedBody)}`)
+      }
     }
+  } catch {
+    lines.push('响应内容读取失败')
   }
-  return errorMsg
+
+  const hint = getHttpStatusHint(response.status)
+  if (hint) lines.push(`建议：${hint}`)
+
+  return lines.join('\n')
 }
 
 function createRequestHeaders(settings: AppSettings): Record<string, string> {
@@ -339,12 +478,17 @@ async function callImagesApiSingle(opts: CallApiOptions): Promise<CallApiResult>
         formData.append('mask', maskBlob, 'mask.png')
       }
 
-      response = await fetch(buildApiUrl(settings.baseUrl, 'images/edits', proxyConfig, useApiProxy), {
+      const requestUrl = buildApiUrl(settings.baseUrl, 'images/edits', proxyConfig, useApiProxy)
+      response = await fetchWithFriendlyErrors(requestUrl, {
         method: 'POST',
         headers: requestHeaders,
         cache: 'no-store',
         body: formData,
         signal: controller.signal,
+      }, {
+        operation: 'Images API 编辑',
+        timeoutSeconds: settings.timeout,
+        useApiProxy,
       })
     } else {
       const body: Record<string, unknown> = {
@@ -366,7 +510,8 @@ async function callImagesApiSingle(opts: CallApiOptions): Promise<CallApiResult>
         body.n = params.n
       }
 
-      response = await fetch(buildApiUrl(settings.baseUrl, 'images/generations', proxyConfig, useApiProxy), {
+      const requestUrl = buildApiUrl(settings.baseUrl, 'images/generations', proxyConfig, useApiProxy)
+      response = await fetchWithFriendlyErrors(requestUrl, {
         method: 'POST',
         headers: {
           ...requestHeaders,
@@ -375,6 +520,10 @@ async function callImagesApiSingle(opts: CallApiOptions): Promise<CallApiResult>
         cache: 'no-store',
         body: JSON.stringify(body),
         signal: controller.signal,
+      }, {
+        operation: 'Images API 生成',
+        timeoutSeconds: settings.timeout,
+        useApiProxy,
       })
     }
 
@@ -399,7 +548,7 @@ async function callImagesApiSingle(opts: CallApiOptions): Promise<CallApiResult>
       }
 
       if (isHttpUrl(item.url)) {
-        images.push(await fetchImageUrlAsDataUrl(item.url, mime, controller.signal))
+        images.push(await fetchImageUrlAsDataUrl(item.url, mime, controller.signal, settings.timeout))
         revisedPrompts.push(typeof item.revised_prompt === 'string' ? item.revised_prompt : undefined)
       }
     }
@@ -482,7 +631,8 @@ async function callResponsesImageApiSingle(opts: CallApiOptions): Promise<CallAp
       tool_choice: 'required',
     }
 
-    const response = await fetch(buildApiUrl(settings.baseUrl, 'responses', proxyConfig, useApiProxy), {
+    const requestUrl = buildApiUrl(settings.baseUrl, 'responses', proxyConfig, useApiProxy)
+    const response = await fetchWithFriendlyErrors(requestUrl, {
       method: 'POST',
       headers: {
         ...requestHeaders,
@@ -491,6 +641,10 @@ async function callResponsesImageApiSingle(opts: CallApiOptions): Promise<CallAp
       cache: 'no-store',
       body: JSON.stringify(body),
       signal: controller.signal,
+    }, {
+      operation: 'Responses API 生成',
+      timeoutSeconds: settings.timeout,
+      useApiProxy,
     })
 
     if (!response.ok) {

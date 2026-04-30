@@ -3,7 +3,7 @@ import { useStore, getCachedImage, ensureImageCached, reuseConfig, editOutputs, 
 import { useCloseOnEscape } from '../hooks/useCloseOnEscape'
 import { formatImageRatio } from '../lib/size'
 import { ActualValueBadge, DetailParamValue } from '../lib/paramDisplay'
-import { copyBlobToClipboard, copyTextToClipboard, getClipboardFailureMessage } from '../lib/clipboard'
+import { copyImageSourceToClipboard, copyTextToClipboard, getClipboardFailureMessage } from '../lib/clipboard'
 import { createMaskPreviewDataUrl } from '../lib/canvasImage'
 
 export default function DetailModal() {
@@ -245,9 +245,7 @@ export default function DetailModal() {
     const src = imgId ? imageSrcs[imgId] : ''
     if (!src) return
     try {
-      const res = await fetch(src)
-      const blob = await res.blob()
-      await copyBlobToClipboard(blob)
+      await copyImageSourceToClipboard(src)
       showToast('参考图已复制', 'success')
     } catch (err) {
       console.error(err)
@@ -376,16 +374,12 @@ export default function DetailModal() {
               <svg className="w-10 h-10 text-red-400 mx-auto mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
               </svg>
-              <p
-                className="overflow-hidden text-sm leading-6 text-red-500 break-all"
-                style={{
-                  display: '-webkit-box',
-                  WebkitBoxOrient: 'vertical',
-                  WebkitLineClamp: 4,
-                }}
+              <div
+                data-selectable-text
+                className="max-h-44 overflow-y-auto rounded-2xl border border-red-200/70 bg-red-50/70 p-3 text-left text-xs leading-5 text-red-600 whitespace-pre-wrap break-words custom-scrollbar dark:border-red-400/20 dark:bg-red-500/10 dark:text-red-300"
               >
                 {task.error || '生成失败'}
-              </p>
+              </div>
               <div className="mt-3 flex items-center justify-center gap-2">
                 <button
                   type="button"
