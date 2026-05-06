@@ -22,16 +22,31 @@ import {
   storeImage,
   hashDataUrl,
 } from './lib/db'
-import { callImageApi } from './lib/api'
-import { validateMaskMatchesImage } from './lib/canvasImage'
+import { fetchImageJobResult, fetchImageJobStatus, submitImageJob } from './lib/api'
+import {
+  optimizeInputImageForUpload,
+  optimizeMaskedInputImageForUpload,
+  validateMaskMatchesImage,
+} from './lib/canvasImage'
 import { orderInputImagesForMask } from './lib/mask'
 import { normalizeImageSize } from './lib/size'
+import {
+  createTaskTimeoutMessage,
+  getTaskElapsedMs,
+  getTaskRemainingMs,
+  getTaskTimeoutMs,
+  getTaskTimeoutSeconds,
+  hasTaskTimedOut,
+  normalizeTaskTimeoutSeconds,
+} from './lib/taskTiming'
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate'
 
 // ===== Image cache =====
 // 内存缓存，id → dataUrl，避免每次从 IndexedDB 读取
 
 const imageCache = new Map<string, string>()
+const JOB_POLL_INTERVAL_MS = 3000
+const JOB_POLL_FAILURE_LIMIT = 3
 
 export function getCachedImage(id: string): string | undefined {
   return imageCache.get(id)
@@ -55,6 +70,28 @@ function orderImagesWithMaskFirst(images: InputImage[], maskTargetImageId: strin
   const [maskImage] = next.splice(maskIdx, 1)
   next.unshift(maskImage)
   return next
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms)
+  })
+}
+
+function getTaskPollTimeoutSeconds(task: TaskRecord, settings: AppSettings, now = Date.now()): number {
+  const requestTimeoutSeconds = Math.max(1, Math.min(getTaskTimeoutSeconds(task, settings.timeout), 30))
+  const remainingSeconds = Math.max(1, Math.ceil(getTaskRemainingMs(task, now, settings.timeout) / 1000))
+  return Math.min(requestTimeoutSeconds, remainingSeconds)
+}
+
+function getTaskTimeoutError(task: TaskRecord, fallbackTimeout = DEFAULT_SETTINGS.timeout): Error {
+  return new Error(createTaskTimeoutMessage(getTaskTimeoutSeconds(task, fallbackTimeout)))
+}
+
+function releaseTaskInputCache(task: TaskRecord) {
+  for (const imgId of task.inputImageIds) {
+    imageCache.delete(imgId)
+  }
 }
 
 // ===== Store 类型 =====
@@ -344,11 +381,57 @@ function normalizeParamsForSettings(params: TaskParams, settings: AppSettings): 
 /** 初始化：从 IndexedDB 加载任务和图片缓存，清理孤立图片 */
 export async function initStore() {
   const tasks = await getAllTasks()
-  useStore.getState().setTasks(tasks)
+  const initializedAt = Date.now()
+  const fallbackTimeoutSeconds = normalizeTaskTimeoutSeconds(useStore.getState().settings.timeout)
+  const normalizedTasks = tasks.map((task) => {
+    const normalizedTask = task.timeoutSeconds === getTaskTimeoutSeconds(task, fallbackTimeoutSeconds)
+      ? task
+      : {
+          ...task,
+          timeoutSeconds: getTaskTimeoutSeconds(task, fallbackTimeoutSeconds),
+        }
+
+    if (normalizedTask.status !== 'running') {
+      return normalizedTask
+    }
+
+    if (hasTaskTimedOut(normalizedTask, initializedAt, fallbackTimeoutSeconds)) {
+      const elapsed = getTaskTimeoutMs(normalizedTask, fallbackTimeoutSeconds)
+      return {
+        ...normalizedTask,
+        status: 'error' as const,
+        error: createTaskTimeoutMessage(getTaskTimeoutSeconds(normalizedTask, fallbackTimeoutSeconds)),
+        finishedAt: normalizedTask.createdAt + elapsed,
+        elapsed,
+        remoteJobId: undefined,
+        remoteJobSecret: undefined,
+      }
+    }
+
+    if (normalizedTask.remoteJobId && normalizedTask.remoteJobSecret) {
+      return normalizedTask
+    }
+
+    return {
+      ...normalizedTask,
+      status: 'error' as const,
+      error: '旧版本运行中的任务在页面刷新后无法继续跟踪，请重试',
+      finishedAt: normalizedTask.createdAt + (getTaskElapsedMs(normalizedTask, initializedAt, fallbackTimeoutSeconds) ?? 0),
+      elapsed: getTaskElapsedMs(normalizedTask, initializedAt, fallbackTimeoutSeconds),
+      remoteJobId: undefined,
+      remoteJobSecret: undefined,
+    }
+  })
+  useStore.getState().setTasks(normalizedTasks)
+  await Promise.all(
+    normalizedTasks
+      .filter((task, index) => task !== tasks[index])
+      .map((task) => putTask(task)),
+  )
 
   // 收集所有任务引用的图片 id
   const referencedIds = new Set<string>()
-  for (const t of tasks) {
+  for (const t of normalizedTasks) {
     for (const id of t.inputImageIds || []) referencedIds.add(id)
     if (t.maskImageId) referencedIds.add(t.maskImageId)
     for (const id of t.outputImages || []) referencedIds.add(id)
@@ -361,6 +444,236 @@ export async function initStore() {
       imageCache.set(img.id, img.dataUrl)
     } else {
       await deleteImage(img.id)
+    }
+  }
+
+  for (const task of normalizedTasks) {
+    if (task.status !== 'running' || !task.remoteJobId || !task.remoteJobSecret) continue
+    void trackRemoteJob(task.id, task.remoteJobId, task.remoteJobSecret)
+  }
+}
+
+async function prepareTaskInputs(task: TaskRecord) {
+  const inputDataUrls: string[] = []
+  let optimizedImageCount = 0
+  let resizedImageCount = 0
+  for (const imgId of task.inputImageIds) {
+    const dataUrl = await ensureImageCached(imgId)
+    if (!dataUrl) throw new Error('输入图片已不存在')
+    inputDataUrls.push(dataUrl)
+  }
+
+  let maskDataUrl: string | undefined
+  if (task.maskImageId) {
+    maskDataUrl = await ensureImageCached(task.maskImageId)
+    if (!maskDataUrl) throw new Error('遮罩图片已不存在')
+  }
+
+  if (maskDataUrl && inputDataUrls[0]) {
+    const optimizedMaskedInput = await optimizeMaskedInputImageForUpload(inputDataUrls[0], maskDataUrl)
+    inputDataUrls[0] = optimizedMaskedInput.image.dataUrl
+    maskDataUrl = optimizedMaskedInput.mask.dataUrl
+    if (optimizedMaskedInput.image.optimized || optimizedMaskedInput.mask.optimized) optimizedImageCount += 1
+    if (optimizedMaskedInput.image.resized || optimizedMaskedInput.mask.resized) resizedImageCount += 1
+  }
+
+  const optimizeStartIndex = maskDataUrl ? 1 : 0
+  for (let i = optimizeStartIndex; i < inputDataUrls.length; i++) {
+    const optimizedImage = await optimizeInputImageForUpload(inputDataUrls[i])
+    inputDataUrls[i] = optimizedImage.dataUrl
+    if (optimizedImage.optimized) optimizedImageCount += 1
+    if (optimizedImage.resized) resizedImageCount += 1
+  }
+
+  return {
+    inputDataUrls,
+    maskDataUrl,
+    optimizedImageCount,
+    resizedImageCount,
+  }
+}
+
+function showTaskImageOptimizationToast(optimizedImageCount: number, resizedImageCount: number) {
+  if (optimizedImageCount <= 0) return
+  useStore.getState().showToast(
+    resizedImageCount > 0
+      ? `已自动优化 ${optimizedImageCount} 张大图，其中 ${resizedImageCount} 张进一步缩小了分辨率`
+      : `已自动压缩 ${optimizedImageCount} 张大图以减少上传压力`,
+    'info',
+  )
+}
+
+async function finalizeTaskSuccess(taskId: string, task: TaskRecord, result: Awaited<ReturnType<typeof fetchImageJobResult>>) {
+  const { settings } = useStore.getState()
+  const finishedAt = Date.now()
+  const elapsed = getTaskElapsedMs(task, finishedAt, settings.timeout) ?? Math.max(0, finishedAt - task.createdAt)
+
+  const outputIds: string[] = []
+  for (const dataUrl of result.images) {
+    const imgId = await storeImage(dataUrl, 'generated')
+    imageCache.set(imgId, dataUrl)
+    outputIds.push(imgId)
+  }
+
+  const actualParamsByImage = result.actualParamsList?.reduce<Record<string, Partial<TaskParams>>>((acc, params, index) => {
+    const imgId = outputIds[index]
+    if (imgId && params && Object.keys(params).length > 0) acc[imgId] = params
+    return acc
+  }, {})
+  const revisedPromptByImage = result.revisedPrompts?.reduce<Record<string, string>>((acc, revisedPrompt, index) => {
+    const imgId = outputIds[index]
+    if (imgId && revisedPrompt && revisedPrompt.trim()) acc[imgId] = revisedPrompt
+    return acc
+  }, {})
+  const promptWasRevised = result.revisedPrompts?.some(
+    (revisedPrompt) => revisedPrompt?.trim() && revisedPrompt.trim() !== task.prompt.trim(),
+  )
+  const hasRevisedPromptValue = result.revisedPrompts?.some((revisedPrompt) => revisedPrompt?.trim())
+  if (settings.generationMode !== 'managed' && !settings.codexCli) {
+    if (promptWasRevised) {
+      showCodexCliPrompt()
+    } else if (!hasRevisedPromptValue) {
+      showCodexCliPrompt(false, '接口没有返回官方 API 会返回的部分信息')
+    }
+  }
+
+  updateTaskInStore(taskId, {
+    outputImages: outputIds,
+    actualParams: { ...result.actualParams, n: outputIds.length },
+    actualParamsByImage: actualParamsByImage && Object.keys(actualParamsByImage).length > 0 ? actualParamsByImage : undefined,
+    revisedPromptByImage: revisedPromptByImage && Object.keys(revisedPromptByImage).length > 0 ? revisedPromptByImage : undefined,
+    status: 'done',
+    finishedAt: task.createdAt + elapsed,
+    elapsed,
+    remoteJobId: undefined,
+    remoteJobSecret: undefined,
+  })
+
+  useStore.getState().showToast(
+    result.quotaRemaining == null
+      ? `生成完成，共 ${outputIds.length} 张图片`
+      : `生成完成，共 ${outputIds.length} 张图片，托管 Key 剩余额度 ${result.quotaRemaining}`,
+    'success',
+  )
+  const currentMask = useStore.getState().maskDraft
+  if (
+    task.maskImageId &&
+    currentMask &&
+    currentMask.targetImageId === task.maskTargetImageId
+  ) {
+    const persistedMask = await ensureImageCached(task.maskImageId)
+    if (persistedMask && currentMask.maskDataUrl === persistedMask) {
+      useStore.getState().clearMaskDraft()
+    }
+  }
+}
+
+function failTask(taskId: string, task: TaskRecord, err: unknown) {
+  const fallbackTimeoutSeconds = normalizeTaskTimeoutSeconds(useStore.getState().settings.timeout)
+  const elapsed = getTaskElapsedMs(task, Date.now(), fallbackTimeoutSeconds) ?? 0
+  updateTaskInStore(taskId, {
+    status: 'error',
+    error: err instanceof Error ? err.message : String(err),
+    finishedAt: task.createdAt + elapsed,
+    elapsed,
+    remoteJobId: undefined,
+    remoteJobSecret: undefined,
+  })
+  useStore.getState().setDetailTaskId(taskId)
+}
+
+async function trackRemoteJob(taskId: string, remoteJobId: string, remoteJobSecret: string) {
+  let consecutiveFailures = 0
+
+  while (true) {
+    const settings = useStore.getState().settings
+    const currentTask = useStore.getState().tasks.find((task) => task.id === taskId)
+    if (
+      !currentTask ||
+      currentTask.status !== 'running' ||
+      currentTask.remoteJobId !== remoteJobId ||
+      currentTask.remoteJobSecret !== remoteJobSecret
+    ) {
+      return
+    }
+
+    if (hasTaskTimedOut(currentTask, Date.now(), settings.timeout)) {
+      failTask(taskId, currentTask, getTaskTimeoutError(currentTask, settings.timeout))
+      return
+    }
+
+    try {
+      const timeout = getTaskPollTimeoutSeconds(currentTask, settings)
+      const status = await fetchImageJobStatus({ jobId: remoteJobId, jobSecret: remoteJobSecret }, timeout)
+      consecutiveFailures = 0
+
+      const latestTask = useStore.getState().tasks.find((task) => task.id === taskId)
+      if (
+        !latestTask ||
+        latestTask.status !== 'running' ||
+        latestTask.remoteJobId !== remoteJobId ||
+        latestTask.remoteJobSecret !== remoteJobSecret
+      ) {
+        return
+      }
+
+      if (hasTaskTimedOut(latestTask, Date.now(), settings.timeout)) {
+        failTask(taskId, latestTask, getTaskTimeoutError(latestTask, settings.timeout))
+        return
+      }
+
+      if (status.status === 'queued' || status.status === 'running') {
+        await sleep(Math.min(JOB_POLL_INTERVAL_MS, getTaskRemainingMs(latestTask, Date.now(), settings.timeout)))
+        continue
+      }
+
+      if (status.status === 'error') {
+        failTask(taskId, latestTask, new Error(status.error || '服务端任务失败'))
+        return
+      }
+
+      const resultTimeout = getTaskPollTimeoutSeconds(latestTask, settings)
+      const result = await fetchImageJobResult({ jobId: remoteJobId, jobSecret: remoteJobSecret }, resultTimeout)
+
+      const finalTask = useStore.getState().tasks.find((task) => task.id === taskId)
+      if (
+        !finalTask ||
+        finalTask.status !== 'running' ||
+        finalTask.remoteJobId !== remoteJobId ||
+        finalTask.remoteJobSecret !== remoteJobSecret
+      ) {
+        return
+      }
+
+      if (hasTaskTimedOut(finalTask, Date.now(), settings.timeout)) {
+        failTask(taskId, finalTask, getTaskTimeoutError(finalTask, settings.timeout))
+        return
+      }
+
+      await finalizeTaskSuccess(taskId, finalTask, result)
+      return
+    } catch (err) {
+      const latestTask = useStore.getState().tasks.find((task) => task.id === taskId)
+      if (
+        latestTask &&
+        latestTask.status === 'running' &&
+        latestTask.remoteJobId === remoteJobId &&
+        latestTask.remoteJobSecret === remoteJobSecret &&
+        hasTaskTimedOut(latestTask, Date.now(), settings.timeout)
+      ) {
+        failTask(taskId, latestTask, getTaskTimeoutError(latestTask, settings.timeout))
+        return
+      }
+
+      consecutiveFailures += 1
+      if (consecutiveFailures < JOB_POLL_FAILURE_LIMIT) {
+        if (latestTask) {
+          await sleep(Math.min(JOB_POLL_INTERVAL_MS, getTaskRemainingMs(latestTask, Date.now(), settings.timeout)))
+        }
+        continue
+      }
+      failTask(taskId, currentTask, err)
+      return
     }
   }
 }
@@ -433,6 +746,7 @@ export async function submitTask(options: { allowFullMask?: boolean } = {}) {
     id: taskId,
     prompt: prompt.trim(),
     params: normalizedParams,
+    timeoutSeconds: normalizeTaskTimeoutSeconds(settings.timeout),
     inputImageIds: orderedInputImages.map((i) => i.id),
     maskTargetImageId,
     maskImageId,
@@ -458,96 +772,28 @@ async function executeTask(taskId: string) {
   if (!task) return
 
   try {
-    // 获取输入图片 data URLs
-    const inputDataUrls: string[] = []
-    for (const imgId of task.inputImageIds) {
-      const dataUrl = await ensureImageCached(imgId)
-      if (!dataUrl) throw new Error('输入图片已不存在')
-      inputDataUrls.push(dataUrl)
-    }
-    let maskDataUrl: string | undefined
-    if (task.maskImageId) {
-      maskDataUrl = await ensureImageCached(task.maskImageId)
-      if (!maskDataUrl) throw new Error('遮罩图片已不存在')
-    }
+    const prepared = await prepareTaskInputs(task)
+    showTaskImageOptimizationToast(prepared.optimizedImageCount, prepared.resizedImageCount)
 
-    const result = await callImageApi({
+    const remoteJob = await submitImageJob({
       settings,
       prompt: task.prompt,
       params: task.params,
-      inputImageDataUrls: inputDataUrls,
-      maskDataUrl,
+      inputImageDataUrls: prepared.inputDataUrls,
+      maskDataUrl: prepared.maskDataUrl,
     })
 
-    // 存储输出图片
-    const outputIds: string[] = []
-    for (const dataUrl of result.images) {
-      const imgId = await storeImage(dataUrl, 'generated')
-      imageCache.set(imgId, dataUrl)
-      outputIds.push(imgId)
-    }
-    const actualParamsByImage = result.actualParamsList?.reduce<Record<string, Partial<TaskParams>>>((acc, params, index) => {
-      const imgId = outputIds[index]
-      if (imgId && params && Object.keys(params).length > 0) acc[imgId] = params
-      return acc
-    }, {})
-    const revisedPromptByImage = result.revisedPrompts?.reduce<Record<string, string>>((acc, revisedPrompt, index) => {
-      const imgId = outputIds[index]
-      if (imgId && revisedPrompt && revisedPrompt.trim()) acc[imgId] = revisedPrompt
-      return acc
-    }, {})
-    const promptWasRevised = result.revisedPrompts?.some(
-      (revisedPrompt) => revisedPrompt?.trim() && revisedPrompt.trim() !== task.prompt.trim(),
-    )
-    const hasRevisedPromptValue = result.revisedPrompts?.some((revisedPrompt) => revisedPrompt?.trim())
-    if (settings.generationMode !== 'managed' && !settings.codexCli) {
-      if (promptWasRevised) {
-        showCodexCliPrompt()
-      } else if (!hasRevisedPromptValue) {
-        showCodexCliPrompt(false, '接口没有返回官方 API 会返回的部分信息')
-      }
-    }
-
-    // 更新任务
     updateTaskInStore(taskId, {
-      outputImages: outputIds,
-      actualParams: { ...result.actualParams, n: outputIds.length },
-      actualParamsByImage: actualParamsByImage && Object.keys(actualParamsByImage).length > 0 ? actualParamsByImage : undefined,
-      revisedPromptByImage: revisedPromptByImage && Object.keys(revisedPromptByImage).length > 0 ? revisedPromptByImage : undefined,
-      status: 'done',
-      finishedAt: Date.now(),
-      elapsed: Date.now() - task.createdAt,
+      remoteJobId: remoteJob.jobId,
+      remoteJobSecret: remoteJob.jobSecret,
     })
-
-    useStore.getState().showToast(
-      result.quotaRemaining == null
-        ? `生成完成，共 ${outputIds.length} 张图片`
-        : `生成完成，共 ${outputIds.length} 张图片，托管 Key 剩余额度 ${result.quotaRemaining}`,
-      'success',
-    )
-    const currentMask = useStore.getState().maskDraft
-    if (
-      maskDataUrl &&
-      currentMask &&
-      currentMask.targetImageId === task.maskTargetImageId &&
-      currentMask.maskDataUrl === maskDataUrl
-    ) {
-      useStore.getState().clearMaskDraft()
-    }
+    await trackRemoteJob(taskId, remoteJob.jobId, remoteJob.jobSecret)
   } catch (err) {
-    updateTaskInStore(taskId, {
-      status: 'error',
-      error: err instanceof Error ? err.message : String(err),
-      finishedAt: Date.now(),
-      elapsed: Date.now() - task.createdAt,
-    })
-    useStore.getState().setDetailTaskId(taskId)
+    failTask(taskId, task, err)
   }
 
   // 释放输入图片的内存缓存（已持久化到 IndexedDB，后续按需从 DB 加载）
-  for (const imgId of task.inputImageIds) {
-    imageCache.delete(imgId)
-  }
+  releaseTaskInputCache(task)
 }
 
 export function updateTaskInStore(taskId: string, patch: Partial<TaskRecord>) {
@@ -569,6 +815,7 @@ export async function retryTask(task: TaskRecord) {
     id: taskId,
     prompt: task.prompt,
     params: normalizedParams,
+    timeoutSeconds: normalizeTaskTimeoutSeconds(settings.timeout),
     inputImageIds: [...task.inputImageIds],
     maskTargetImageId: task.maskTargetImageId ?? null,
     maskImageId: task.maskImageId ?? null,
@@ -852,6 +1099,10 @@ export async function importData(file: File) {
 
     const tasks = await getAllTasks()
     useStore.getState().setTasks(tasks)
+    for (const task of tasks) {
+      if (task.status !== 'running' || !task.remoteJobId || !task.remoteJobSecret) continue
+      void trackRemoteJob(task.id, task.remoteJobId, task.remoteJobSecret)
+    }
     useStore
       .getState()
       .showToast(`已导入 ${data.tasks.length} 条记录`, 'success')

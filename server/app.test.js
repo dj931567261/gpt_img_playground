@@ -12,7 +12,10 @@ let app
 
 async function startApp() {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpt-img-http-'))
-  db = await openManagedDatabase({ dbPath: path.join(tempDir, 'app.db') })
+  db = await openManagedDatabase({
+    dbPath: path.join(tempDir, 'app.db'),
+    encryptionSecret: 'test-admin-secret',
+  })
   app = createApp({
     db,
     distDir: tempDir,
@@ -71,6 +74,15 @@ function adminHeaders() {
     authorization: 'Bearer admin-token',
     'content-type': 'application/json',
   }
+}
+
+async function waitFor(check, { attempts = 20, delayMs = 10 } = {}) {
+  for (let index = 0; index < attempts; index += 1) {
+    const result = await check()
+    if (result) return result
+    await new Promise((resolve) => setTimeout(resolve, delayMs))
+  }
+  throw new Error('waitFor timed out')
 }
 
 async function createChannel(overrides = {}) {
@@ -188,6 +200,11 @@ describe('backend admin HTTP API', () => {
     expect(uiResponse.text).toContain("if (!window.confirm('确认删除/停用上游渠道「' + (channel.name || channel.id) + '」？")
     expect(uiResponse.text).toContain("api('/api/admin/upstream-channels/' + channel.id, { method: 'DELETE' })")
     expect(uiResponse.text).toContain("setNotice(channelResult, '渠道已删除/停用，列表已刷新')")
+    expect(uiResponse.text).toContain("copy.textContent = '复制 Key'")
+    expect(uiResponse.text).toContain('copy.disabled = !key.secretAvailable')
+    expect(uiResponse.text).toContain("copy.title = '旧版本创建的托管 Key 未保存可复制明文，请重新创建'")
+    expect(uiResponse.text).toContain("api('/api/admin/managed-keys/' + key.id + '/secret')")
+    expect(uiResponse.text).toContain('navigator.clipboard')
     const deleteHandlerIndex = uiResponse.text.indexOf('removeButton.onclick = () => {')
     const deleteConfirmIndex = uiResponse.text.indexOf('if (!window.confirm(', deleteHandlerIndex)
     const deleteCallIndex = uiResponse.text.indexOf("api('/api/admin/upstream-channels/' + channel.id, { method: 'DELETE' })", deleteHandlerIndex)
@@ -260,6 +277,7 @@ describe('backend admin HTTP API', () => {
     expect(createKeyResponse.status).toBe(201)
     expect(createKeyResponse.json.managedKey).toMatch(/^mgk_/)
     expect(createKeyResponse.json.channelName).toBe('primary channel')
+    expect(createKeyResponse.json.secretAvailable).toBe(true)
     expect(createKeyResponse.json.upstreamApiKeyMasked).toBeUndefined()
     expect(createKeyResponse.text).not.toContain('sk-secret-admin')
     expect(createKeyResponse.text).not.toContain('sk-***dmin')
@@ -271,6 +289,7 @@ describe('backend admin HTTP API', () => {
     })
     expect(listKeysResponse.json).toHaveLength(1)
     expect(listKeysResponse.json[0].channelName).toBe('primary channel')
+    expect(listKeysResponse.json[0].secretAvailable).toBe(true)
     expect(listKeysResponse.text).not.toContain('sk-secret-admin')
     expect(listKeysResponse.text).not.toContain('sk-***dmin')
     expect(listKeysResponse.text).not.toContain('https://api.example.com')
@@ -509,6 +528,159 @@ describe('backend admin HTTP API', () => {
     expect(invalidQuotaResponse.json.error.code).toBe('invalid_managed_key')
   })
 
+  it('runs custom image jobs through the same-origin backend and exposes polling endpoints', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      data: [{ b64_json: 'aW1hZ2U=' }],
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+
+    const createJobResponse = await callApp({
+      method: 'POST',
+      url: '/api/jobs/image',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        generationMode: 'custom',
+        apiKey: 'sk-custom-secret',
+        baseUrl: 'https://newapi.unrecycle.me',
+        model: 'gpt-image-2',
+        apiMode: 'images',
+        codexCli: true,
+        timeoutSeconds: 300,
+        prompt: 'custom prompt',
+        params: { n: 1, output_format: 'png' },
+        inputImageDataUrls: ['data:image/png;base64,aW5wdXQ='],
+        maskDataUrl: null,
+      }),
+    })
+
+    expect(createJobResponse.status).toBe(202)
+    expect(createJobResponse.json.jobId).toMatch(/^job_/)
+    expect(createJobResponse.json.jobSecret).toBeTruthy()
+    expect(createJobResponse.text).not.toContain('sk-custom-secret')
+    expect(createJobResponse.text).not.toContain('https://newapi.unrecycle.me')
+
+    const jobPath = `/api/jobs/${createJobResponse.json.jobId}?secret=${encodeURIComponent(createJobResponse.json.jobSecret)}`
+    const statusResponse = await waitFor(async () => {
+      const response = await callApp({ url: jobPath })
+      return response.json?.status === 'done' ? response : null
+    })
+
+    expect(statusResponse.status).toBe(200)
+    expect(statusResponse.json.status).toBe('done')
+    expect(statusResponse.json.error).toBeNull()
+
+    const resultResponse = await callApp({
+      url: `/api/jobs/${createJobResponse.json.jobId}/result?secret=${encodeURIComponent(createJobResponse.json.jobSecret)}`,
+    })
+    expect(resultResponse.status).toBe(200)
+    expect(resultResponse.json.images).toEqual(['data:image/png;base64,aW1hZ2U='])
+    expect(resultResponse.text).not.toContain('sk-custom-secret')
+  })
+
+  it('keeps completed image jobs available after app recreation', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      data: [{ b64_json: 'cGVyc2lzdGVk' }],
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+
+    const createJobResponse = await callApp({
+      method: 'POST',
+      url: '/api/jobs/image',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        generationMode: 'custom',
+        apiKey: 'sk-custom-secret',
+        baseUrl: 'https://newapi.unrecycle.me',
+        model: 'gpt-image-2',
+        apiMode: 'images',
+        codexCli: true,
+        timeoutSeconds: 300,
+        prompt: 'persisted prompt',
+        params: { n: 1, output_format: 'png' },
+        inputImageDataUrls: [],
+        maskDataUrl: null,
+      }),
+    })
+
+    const jobPath = `/api/jobs/${createJobResponse.json.jobId}?secret=${encodeURIComponent(createJobResponse.json.jobSecret)}`
+    await waitFor(async () => {
+      const response = await callApp({ url: jobPath })
+      return response.json?.status === 'done' ? response : null
+    })
+
+    db.close()
+    db = await openManagedDatabase({
+      dbPath: path.join(tempDir, 'app.db'),
+      encryptionSecret: 'test-admin-secret',
+    })
+    app = createApp({
+      db,
+      distDir: tempDir,
+      adminToken: 'admin-token',
+      env: { ENABLE_API_PROXY: 'false', API_URL: 'https://api.example.com/v1', DATA_DIR: tempDir },
+    })
+
+    const statusResponse = await callApp({ url: jobPath })
+    const resultResponse = await callApp({
+      url: `/api/jobs/${createJobResponse.json.jobId}/result?secret=${encodeURIComponent(createJobResponse.json.jobSecret)}`,
+    })
+    expect(statusResponse.status).toBe(200)
+    expect(statusResponse.json.status).toBe('done')
+    expect(resultResponse.status).toBe(200)
+    expect(resultResponse.json.images).toEqual(['data:image/png;base64,cGVyc2lzdGVk'])
+  })
+
+  it('returns managed key plaintext for newly created keys and rejects legacy keys without stored secret', async () => {
+    const channelResponse = await createChannel({ upstreamApiKey: 'sk-copy-secret' })
+    const createResponse = await createManagedKey(channelResponse.json.id, { quotaTotal: 4 })
+
+    const secretResponse = await callApp({
+      url: `/api/admin/managed-keys/${createResponse.json.id}/secret`,
+      headers: { authorization: 'Bearer admin-token' },
+    })
+
+    expect(secretResponse.status).toBe(200)
+    expect(secretResponse.json).toMatchObject({
+      id: createResponse.json.id,
+      name: 'managed key',
+      managedKey: createResponse.json.managedKey,
+    })
+    expect(secretResponse.text).not.toContain('sk-copy-secret')
+
+    const legacyChannelResponse = await createChannel({ name: 'legacy channel', upstreamApiKey: 'sk-legacy-admin' })
+    const legacyResponse = await callApp({
+      method: 'POST',
+      url: '/api/admin/managed-keys',
+      headers: adminHeaders(),
+      body: JSON.stringify({
+        name: 'legacy plain secret test',
+        quotaTotal: 2,
+        channelId: legacyChannelResponse.json.id,
+        model: 'gpt-image-2',
+      }),
+    })
+    db.db.run('UPDATE managed_keys SET encrypted_secret = NULL WHERE id = ?', [legacyResponse.json.id])
+
+    const unavailableSecretResponse = await callApp({
+      url: `/api/admin/managed-keys/${legacyResponse.json.id}/secret`,
+      headers: { authorization: 'Bearer admin-token' },
+    })
+
+    expect(unavailableSecretResponse.status).toBe(409)
+    expect(unavailableSecretResponse.json.error.code).toBe('managed_key_secret_unavailable')
+
+    const keysResponse = await callApp({
+      url: '/api/admin/managed-keys',
+      headers: { authorization: 'Bearer admin-token' },
+    })
+    const legacyKey = keysResponse.json.find((item) => item.id === legacyResponse.json.id)
+    expect(legacyKey.secretAvailable).toBe(false)
+  })
+
   it('proxies allowed API paths without duplicating /v1 in Docker runtime mode', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"ok":true}', {
       status: 200,
@@ -536,5 +708,45 @@ describe('backend admin HTTP API', () => {
     expect(fetchMock).toHaveBeenCalledWith('https://api.example.com/v1/images/generations', expect.objectContaining({
       method: 'POST',
     }))
+  })
+
+  it('uses the client-specified proxy API URL and strips browser-only forwarding headers', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"ok":true}', {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    app = createApp({
+      db,
+      distDir: tempDir,
+      adminToken: 'admin-token',
+      env: { ENABLE_API_PROXY: 'true', API_URL: 'https://api.example.com/v1' },
+    })
+
+    const response = await callApp({
+      method: 'POST',
+      url: '/api-proxy/images/edits',
+      headers: {
+        authorization: 'Bearer sk-client-secret',
+        'content-type': 'multipart/form-data; boundary=test',
+        origin: 'http://127.0.0.1:8081',
+        referer: 'http://127.0.0.1:8081/',
+        'x-api-base-url': 'https://newapi.unrecycle.me',
+      },
+      body: '--test--',
+    })
+
+    expect(response.status).toBe(200)
+    expect(fetchMock).toHaveBeenCalledWith('https://newapi.unrecycle.me/v1/images/edits', expect.objectContaining({
+      method: 'POST',
+    }))
+
+    const fetchOptions = fetchMock.mock.calls[0][1]
+    expect(fetchOptions?.headers).toMatchObject({
+      authorization: 'Bearer sk-client-secret',
+      'content-type': 'multipart/form-data; boundary=test',
+    })
+    expect(fetchOptions?.headers.origin).toBeUndefined()
+    expect(fetchOptions?.headers.referer).toBeUndefined()
+    expect(fetchOptions?.headers['x-api-base-url']).toBeUndefined()
   })
 })

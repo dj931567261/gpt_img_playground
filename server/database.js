@@ -4,8 +4,11 @@ import initSqlJs from 'sql.js'
 import { ApiError } from './errors.js'
 import {
   createManagedKeySecret,
+  decryptManagedKeySecret,
+  encryptManagedKeySecret,
   getKeyPrefix,
   hashManagedKey,
+  hashSecretToken,
   maskSecret,
   nowIso,
   randomId,
@@ -82,6 +85,7 @@ function rowToManagedKey(row) {
     id: row.id,
     name: row.name ?? '',
     keyPrefix: row.key_prefix,
+    encryptedSecret: row.encrypted_secret ?? null,
     channelId: row.channel_id ?? null,
     channelName: row.channel_name ?? '',
     channelEnabled: Boolean(row.channel_enabled),
@@ -104,8 +108,11 @@ function rowToManagedKey(row) {
 function publicManagedKey(row) {
   const key = rowToManagedKey(row)
   if (!key) return null
-  const { upstreamApiKey, upstreamApiUrl, upstreamApiKeyMasked, ...safeKey } = key
-  return safeKey
+  const { upstreamApiKey, upstreamApiUrl, upstreamApiKeyMasked, encryptedSecret, ...safeKey } = key
+  return {
+    ...safeKey,
+    secretAvailable: Boolean(encryptedSecret),
+  }
 }
 
 function publicManagedKeyQuota(row) {
@@ -164,12 +171,28 @@ function rowToLog(row) {
   }
 }
 
+function rowToImageJob(row) {
+  if (!row) return null
+  return {
+    id: row.id,
+    secretHash: row.secret_hash,
+    generationMode: row.generation_mode,
+    status: row.status,
+    resultPath: row.result_path ?? null,
+    errorMessage: row.error_message ?? null,
+    createdAt: row.created_at,
+    startedAt: row.started_at ?? null,
+    finishedAt: row.finished_at ?? null,
+  }
+}
+
 function managedKeySelectClause() {
   return `
     k.id,
     k.name,
     k.key_hash,
     k.key_prefix,
+    k.encrypted_secret,
     k.channel_id,
     k.model,
     k.quota_total,
@@ -189,12 +212,13 @@ function managedKeySelectClause() {
 }
 
 export class ManagedDatabase {
-  constructor({ db, dbPath }) {
+  constructor({ db, dbPath, encryptionSecret }) {
     this.db = db
     this.dbPath = dbPath
+    this.encryptionSecret = String(encryptionSecret || '')
   }
 
-  static async open({ dbPath }) {
+  static async open({ dbPath, encryptionSecret }) {
     const SQL = await getSql()
     let db
     if (dbPath && dbPath !== ':memory:' && fs.existsSync(dbPath)) {
@@ -203,7 +227,7 @@ export class ManagedDatabase {
       db = new SQL.Database()
     }
 
-    const managedDb = new ManagedDatabase({ db, dbPath })
+    const managedDb = new ManagedDatabase({ db, dbPath, encryptionSecret })
     managedDb.initSchema()
     managedDb.save()
     return managedDb
@@ -232,6 +256,7 @@ export class ManagedDatabase {
           name TEXT,
           key_hash TEXT NOT NULL UNIQUE,
           key_prefix TEXT NOT NULL,
+          encrypted_secret TEXT,
           channel_id TEXT NOT NULL,
           model TEXT NOT NULL,
           quota_total INTEGER NOT NULL,
@@ -272,11 +297,32 @@ export class ManagedDatabase {
     } else {
       this.migrateRequestLogs()
     }
+
+    if (!this.tableExists('image_jobs')) {
+      this.db.run(`
+        CREATE TABLE image_jobs (
+          id TEXT PRIMARY KEY,
+          secret_hash TEXT NOT NULL,
+          generation_mode TEXT NOT NULL CHECK (generation_mode IN ('custom', 'managed')),
+          status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'done', 'error')),
+          result_path TEXT,
+          error_message TEXT,
+          created_at TEXT NOT NULL,
+          started_at TEXT,
+          finished_at TEXT
+        );
+      `)
+    } else {
+      this.migrateImageJobs()
+    }
   }
 
   migrateManagedKeys() {
     if (!this.hasColumn('managed_keys', 'channel_id')) {
       this.db.run('ALTER TABLE managed_keys ADD COLUMN channel_id TEXT')
+    }
+    if (!this.hasColumn('managed_keys', 'encrypted_secret')) {
+      this.db.run('ALTER TABLE managed_keys ADD COLUMN encrypted_secret TEXT')
     }
 
     const legacyColumns = ['upstream_api_url', 'upstream_api_key', 'api_mode', 'codex_cli']
@@ -303,6 +349,21 @@ export class ManagedDatabase {
     }
     if (!this.hasColumn('managed_request_logs', 'upstream_channel_name')) {
       this.db.run('ALTER TABLE managed_request_logs ADD COLUMN upstream_channel_name TEXT')
+    }
+  }
+
+  migrateImageJobs() {
+    if (!this.hasColumn('image_jobs', 'result_path')) {
+      this.db.run('ALTER TABLE image_jobs ADD COLUMN result_path TEXT')
+    }
+    if (!this.hasColumn('image_jobs', 'error_message')) {
+      this.db.run('ALTER TABLE image_jobs ADD COLUMN error_message TEXT')
+    }
+    if (!this.hasColumn('image_jobs', 'started_at')) {
+      this.db.run('ALTER TABLE image_jobs ADD COLUMN started_at TEXT')
+    }
+    if (!this.hasColumn('image_jobs', 'finished_at')) {
+      this.db.run('ALTER TABLE image_jobs ADD COLUMN finished_at TEXT')
     }
   }
 
@@ -520,6 +581,7 @@ export class ManagedDatabase {
       'name',
       'key_hash',
       'key_prefix',
+      'encrypted_secret',
       'channel_id',
       'model',
       'quota_total',
@@ -533,6 +595,7 @@ export class ManagedDatabase {
       String(input.name || '').trim(),
       keyHash,
       keyPrefix,
+      encryptManagedKeySecret(managedKey, this.encryptionSecret),
       channel.id,
       model,
       quotaTotal,
@@ -652,6 +715,31 @@ export class ManagedDatabase {
     return publicManagedKeyQuota(row)
   }
 
+  getManagedKeySecret(id) {
+    const row = this.getManagedKeyInternal(id)
+    if (!row) throw new ApiError('not_found', '托管 Key 不存在', 404)
+    const key = rowToManagedKey(row)
+    if (!key?.encryptedSecret) {
+      throw new ApiError('managed_key_secret_unavailable', '该托管 Key 创建于旧版本，未保存可复制明文，请重新创建', 409)
+    }
+
+    try {
+      const managedKey = decryptManagedKeySecret(key.encryptedSecret, this.encryptionSecret)
+      if (!managedKey) {
+        throw new ApiError('managed_key_secret_unavailable', '当前环境未配置可用于恢复托管 Key 明文的密钥', 409)
+      }
+      return {
+        id: key.id,
+        name: key.name,
+        keyPrefix: key.keyPrefix,
+        managedKey,
+      }
+    } catch (error) {
+      if (error instanceof ApiError) throw error
+      throw new ApiError('managed_key_secret_unavailable', '托管 Key 明文恢复失败，请检查服务端密钥配置', 409)
+    }
+  }
+
   consumeQuota(managedKey, cost) {
     const keyHash = hashManagedKey(managedKey)
     const quotaCost = toPositiveInt(cost, 1)
@@ -752,10 +840,114 @@ export class ManagedDatabase {
       [safeLimit],
     ).map(rowToLog)
   }
+
+  createImageJob(input) {
+    this.db.run(
+      `INSERT INTO image_jobs (
+        id, secret_hash, generation_mode, status, result_path, error_message,
+        created_at, started_at, finished_at
+      ) VALUES (?, ?, ?, ?, NULL, NULL, ?, NULL, NULL)`,
+      [
+        String(input.id || '').trim(),
+        String(input.secretHash || '').trim(),
+        input.generationMode === 'managed' ? 'managed' : 'custom',
+        input.status === 'running' ? 'running' : 'queued',
+        nowIso(),
+      ],
+    )
+    this.save()
+    return this.getImageJob(input.id)
+  }
+
+  getImageJob(id) {
+    return rowToImageJob(this.selectOne(
+      'SELECT * FROM image_jobs WHERE id = ?',
+      [String(id || '').trim()],
+    ))
+  }
+
+  getImageJobBySecret(id, secret) {
+    const normalizedId = String(id || '').trim()
+    const normalizedSecret = String(secret || '').trim()
+    const secretHash = normalizedSecret.length === 64 && /^[a-f0-9]+$/i.test(normalizedSecret)
+      ? normalizedSecret
+      : hashSecretToken(normalizedSecret)
+    return rowToImageJob(this.selectOne(
+      'SELECT * FROM image_jobs WHERE id = ? AND secret_hash = ?',
+      [normalizedId, secretHash],
+    ))
+  }
+
+  updateImageJob(id, patch) {
+    const current = this.getImageJob(id)
+    if (!current) throw new ApiError('not_found', '任务不存在', 404)
+
+    const allowed = []
+    const values = []
+    const setIfPresent = (prop, column, transform = (value) => value) => {
+      if (Object.prototype.hasOwnProperty.call(patch, prop)) {
+        const value = transform(patch[prop])
+        if (value !== undefined) {
+          allowed.push(`${column} = ?`)
+          values.push(value)
+        }
+      }
+    }
+
+    setIfPresent('status', 'status', (value) => (
+      value === 'queued' || value === 'running' || value === 'done' || value === 'error'
+        ? value
+        : undefined
+    ))
+    setIfPresent('resultPath', 'result_path', (value) => value == null ? null : String(value).trim() || null)
+    setIfPresent('errorMessage', 'error_message', (value) => value == null ? null : sanitizeErrorMessage(String(value)))
+    setIfPresent('startedAt', 'started_at', (value) => value == null ? null : String(value).trim() || null)
+    setIfPresent('finishedAt', 'finished_at', (value) => value == null ? null : String(value).trim() || null)
+
+    if (!allowed.length) return current
+
+    values.push(String(id || '').trim())
+    this.db.run(`UPDATE image_jobs SET ${allowed.join(', ')} WHERE id = ?`, values)
+    this.save()
+    return this.getImageJob(id)
+  }
+
+  failUnfinishedImageJobs(errorMessage) {
+    const message = sanitizeErrorMessage(String(errorMessage || '任务已中止'))
+    const finishedAt = nowIso()
+    this.db.run(
+      `UPDATE image_jobs
+       SET status = 'error', error_message = ?, finished_at = ?
+       WHERE status IN ('queued', 'running')`,
+      [message, finishedAt],
+    )
+    this.save()
+  }
+
+  deleteExpiredImageJobs(finishedBeforeIso) {
+    const threshold = String(finishedBeforeIso || '').trim()
+    const expiredJobs = this.selectAll(
+      'SELECT * FROM image_jobs WHERE finished_at IS NOT NULL AND finished_at <= ?',
+      [threshold],
+    ).map(rowToImageJob)
+    if (!expiredJobs.length) return []
+
+    this.db.run(
+      'DELETE FROM image_jobs WHERE finished_at IS NOT NULL AND finished_at <= ?',
+      [threshold],
+    )
+    this.save()
+    return expiredJobs
+  }
 }
 
 export async function openManagedDatabase(options = {}) {
   const dataDir = options.dataDir || process.env.DATA_DIR || '/data'
   const dbPath = options.dbPath || path.join(dataDir, 'app.db')
-  return ManagedDatabase.open({ dbPath })
+  const encryptionSecret =
+    options.encryptionSecret ||
+    process.env.MANAGED_KEY_ENCRYPTION_SECRET ||
+    process.env.ADMIN_TOKEN ||
+    ''
+  return ManagedDatabase.open({ dbPath, encryptionSecret })
 }

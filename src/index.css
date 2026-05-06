@@ -49,6 +49,13 @@ img {
   -webkit-touch-callout: none;
 }
 
+img.allow-image-save {
+  -webkit-user-drag: auto;
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default !important;
+}
+
 body.drag-selecting,
 body.drag-selecting * {
   -webkit-user-select: none !important;

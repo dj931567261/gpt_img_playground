@@ -74,6 +74,8 @@ export interface TaskRecord {
   id: string
   prompt: string
   params: TaskParams
+  /** 提交任务时的超时设置快照（秒） */
+  timeoutSeconds?: number
   /** API 返回的实际生效参数，用于标记与请求值不一致的情况 */
   actualParams?: Partial<TaskParams>
   /** 输出图片对应的实际生效参数，key 为 outputImages 中的图片 id */
@@ -92,6 +94,9 @@ export interface TaskRecord {
   finishedAt: number | null
   /** 总耗时毫秒 */
   elapsed: number | null
+  /** 服务端异步任务凭证，仅用于当前任务轮询 */
+  remoteJobId?: string
+  remoteJobSecret?: string
   /** 是否收藏 */
   isFavorite?: boolean
 }

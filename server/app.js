@@ -3,6 +3,7 @@ import path from 'node:path'
 import { createServer } from 'node:http'
 import { pipeline } from 'node:stream/promises'
 import { ApiError, errorBody, toApiError } from './errors.js'
+import { createImageJobService } from './jobService.js'
 import { generateManagedImage, inspectManagedKeyQuota } from './managedService.js'
 import { renderAdminContent, renderAdminPage } from './adminPage.js'
 
@@ -123,6 +124,35 @@ function buildProxyTarget(apiUrl, pathname) {
   return `${base}/${proxyPath}`
 }
 
+function normalizeProxyApiUrl(value, fallback) {
+  const raw = String(value || '').trim()
+  const fallbackUrl = String(fallback || 'https://api.openai.com/v1').trim()
+  const input = raw || fallbackUrl
+  if (!input) return 'https://api.openai.com/v1'
+
+  const withProtocol = /^[a-zA-Z][a-zA-Z\d+.-]*:\/\//.test(input)
+    ? input
+    : `https://${input}`
+
+  try {
+    const url = new URL(withProtocol)
+    if (!['http:', 'https:'].includes(url.protocol)) return fallbackUrl || 'https://api.openai.com/v1'
+    const pathSegments = url.pathname.split('/').filter(Boolean)
+    const v1Index = pathSegments.indexOf('v1')
+    const normalizedSegments = v1Index >= 0
+      ? pathSegments.slice(0, v1Index + 1)
+      : pathSegments.length
+        ? [...pathSegments, 'v1']
+        : ['v1']
+    url.pathname = `/${normalizedSegments.join('/')}`
+    url.search = ''
+    url.hash = ''
+    return url.toString().replace(/\/+$/, '')
+  } catch {
+    return fallbackUrl || 'https://api.openai.com/v1'
+  }
+}
+
 async function handleApiProxy(req, res, url, env) {
   if (env.ENABLE_API_PROXY !== 'true') return sendJson(res, 404, { error: { code: 'not_found', message: 'API proxy is disabled' } })
 
@@ -138,14 +168,28 @@ async function handleApiProxy(req, res, url, env) {
   if (!isAllowedProxyPath(url.pathname)) throw new ApiError('invalid_request', 'API Proxy path restricted', 403)
 
   const body = await readBody(req)
+  const targetApiUrl = normalizeProxyApiUrl(req.headers['x-api-base-url'], env.API_URL)
   const headers = {}
   for (const [name, value] of Object.entries(req.headers)) {
     const lower = name.toLowerCase()
-    if (['host', 'connection', 'content-length'].includes(lower)) continue
+    if ([
+      'host',
+      'connection',
+      'content-length',
+      'origin',
+      'referer',
+      'x-api-base-url',
+      'sec-fetch-dest',
+      'sec-fetch-mode',
+      'sec-fetch-site',
+      'sec-ch-ua',
+      'sec-ch-ua-mobile',
+      'sec-ch-ua-platform',
+    ].includes(lower)) continue
     if (value != null) headers[name] = value
   }
 
-  const upstream = await fetch(buildProxyTarget(env.API_URL, url.pathname), {
+  const upstream = await fetch(buildProxyTarget(targetApiUrl, url.pathname), {
     method: 'POST',
     headers,
     body,
@@ -201,6 +245,10 @@ async function handleAdminApi(req, res, url, db, adminToken) {
   }
 
   const keyMatch = url.pathname.match(/^\/api\/admin\/managed-keys\/([^/]+)$/)
+  const keySecretMatch = url.pathname.match(/^\/api\/admin\/managed-keys\/([^/]+)\/secret$/)
+  if (keySecretMatch && req.method === 'GET') {
+    return sendJson(res, 200, db.getManagedKeySecret(keySecretMatch[1]))
+  }
   if (keyMatch && req.method === 'PATCH') {
     return sendJson(res, 200, db.updateManagedKey(keyMatch[1], await readJson(req)))
   }
@@ -216,7 +264,30 @@ async function handleAdminApi(req, res, url, db, adminToken) {
   throw new ApiError('not_found', '接口不存在', 404)
 }
 
-async function handleRequest(req, res, { db, distDir, adminToken, env }) {
+function getJobSecret(url) {
+  const secret = url.searchParams.get('secret')
+  return typeof secret === 'string' ? secret.trim() : ''
+}
+
+async function handleJobApi(req, res, url, jobService) {
+  if (url.pathname === '/api/jobs/image' && req.method === 'POST') {
+    return sendJson(res, 202, jobService.createJob(await readJson(req)))
+  }
+
+  const resultMatch = url.pathname.match(/^\/api\/jobs\/([^/]+)\/result$/)
+  if (resultMatch && req.method === 'GET') {
+    return sendJson(res, 200, jobService.getJobResult(resultMatch[1], getJobSecret(url)))
+  }
+
+  const jobMatch = url.pathname.match(/^\/api\/jobs\/([^/]+)$/)
+  if (jobMatch && req.method === 'GET') {
+    return sendJson(res, 200, jobService.getJob(jobMatch[1], getJobSecret(url)))
+  }
+
+  throw new ApiError('not_found', '接口不存在', 404)
+}
+
+async function handleRequest(req, res, { db, distDir, adminToken, env, jobService }) {
   const url = new URL(req.url || '/', 'http://localhost')
 
   try {
@@ -232,6 +303,10 @@ async function handleRequest(req, res, { db, distDir, adminToken, env }) {
     if (url.pathname === '/api/managed/quota' && req.method === 'POST') {
       const result = inspectManagedKeyQuota(db, await readJson(req))
       return sendJson(res, 200, result)
+    }
+
+    if (url.pathname.startsWith('/api/jobs/')) {
+      return await handleJobApi(req, res, url, jobService)
     }
 
     if (url.pathname.startsWith('/api/admin/')) {
@@ -292,8 +367,13 @@ export function injectRuntimeConfig(distDir, env = process.env) {
 }
 
 export function createApp(options) {
+  const runtimeOptions = {
+    ...options,
+    jobService: options.jobService || createImageJobService({ db: options.db, env: options.env }),
+  }
   return (req, res) => {
-    void handleRequest(req, res, options).catch((error) => {
+    void handleRequest(req, res, runtimeOptions).catch((error) => {
+      if (res.headersSent || res.writableEnded) return
       const apiError = toApiError(error)
       sendJson(res, apiError.status, errorBody(apiError))
     })

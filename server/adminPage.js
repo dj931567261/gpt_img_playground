@@ -45,6 +45,34 @@ function renderAdminUiScript() {
         select.appendChild(option)
       }
 
+      function copyText(text) {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          return navigator.clipboard.writeText(text)
+        }
+
+        return new Promise((resolve, reject) => {
+          const textarea = document.createElement('textarea')
+          textarea.value = text
+          textarea.setAttribute('readonly', 'readonly')
+          textarea.style.position = 'fixed'
+          textarea.style.opacity = '0'
+          textarea.style.pointerEvents = 'none'
+          document.body.appendChild(textarea)
+          textarea.focus()
+          textarea.select()
+          try {
+            if (!document.execCommand('copy')) {
+              throw new Error('复制失败，请手动保存')
+            }
+            resolve()
+          } catch (error) {
+            reject(error)
+          } finally {
+            document.body.removeChild(textarea)
+          }
+        })
+      }
+
       function createCells(tr, count) {
         const cells = []
         for (let index = 0; index < count; index += 1) {
@@ -261,9 +289,23 @@ function renderAdminUiScript() {
             await api('/api/admin/managed-keys/' + key.id, { method: 'PATCH', body: JSON.stringify({ enabled: !key.enabled }) })
             await refresh()
           }, createResult)
+          const copy = document.createElement('button')
+          copy.className = 'secondary'
+          copy.textContent = '复制 Key'
+          copy.disabled = !key.secretAvailable
+          if (!key.secretAvailable) {
+            copy.title = '旧版本创建的托管 Key 未保存可复制明文，请重新创建'
+          }
+          copy.onclick = () => runAdminAction(async () => {
+            const secret = await api('/api/admin/managed-keys/' + key.id + '/secret')
+            await copyText(secret.managedKey)
+            setNotice(createResult, '托管 Key 已复制到剪贴板：' + (key.name || key.keyPrefix))
+          }, createResult)
           cells[6].appendChild(quota)
           appendText(cells[6], ' ')
           cells[6].appendChild(saveQuota)
+          appendText(cells[6], ' ')
+          cells[6].appendChild(copy)
           appendText(cells[6], ' ')
           cells[6].appendChild(toggle)
           tbody.appendChild(tr)

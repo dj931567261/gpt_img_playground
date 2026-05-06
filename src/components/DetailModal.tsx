@@ -5,6 +5,7 @@ import { formatImageRatio } from '../lib/size'
 import { ActualValueBadge, DetailParamValue } from '../lib/paramDisplay'
 import { copyImageSourceToClipboard, copyTextToClipboard, getClipboardFailureMessage } from '../lib/clipboard'
 import { createMaskPreviewDataUrl } from '../lib/canvasImage'
+import { formatElapsedMs, getTaskElapsedMs } from '../lib/taskTiming'
 
 export default function DetailModal() {
   const tasks = useStore((s) => s.tasks)
@@ -170,17 +171,7 @@ export default function DetailModal() {
   }
 
   const formatDuration = () => {
-    if (task.status === 'running') {
-      const seconds = Math.max(0, Math.floor((now - task.createdAt) / 1000))
-      const mm = String(Math.floor(seconds / 60)).padStart(2, '0')
-      const ss = String(seconds % 60).padStart(2, '0')
-      return `${mm}:${ss}`
-    }
-    if (task.elapsed == null) return null
-    const seconds = Math.floor(task.elapsed / 1000)
-    const mm = String(Math.floor(seconds / 60)).padStart(2, '0')
-    const ss = String(seconds % 60).padStart(2, '0')
-    return `${mm}:${ss}`
+    return formatElapsedMs(getTaskElapsedMs(task, now))
   }
 
   const handleReuse = () => {
@@ -288,6 +279,7 @@ export default function DetailModal() {
               <img
                 ref={mainImageRef}
                 src={currentOutputImageSrc}
+                data-image-context-target="true"
                 className="max-w-[calc(100%-2rem)] max-h-[calc(100%-2rem)] object-contain cursor-pointer"
                 onLoad={() => {
                   const panel = imagePanelRef.current
@@ -495,6 +487,7 @@ export default function DetailModal() {
                         >
                           <img
                             src={displaySrc}
+                            data-image-context-target="true"
                             className="w-full h-full object-cover"
                             alt=""
                           />

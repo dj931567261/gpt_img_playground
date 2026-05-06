@@ -41,6 +41,75 @@ async function blobToDataUrl(blob, fallbackMime) {
   return `data:${blob.type || fallbackMime};base64,${buffer.toString('base64')}`
 }
 
+function collectNetworkErrorDetails(error) {
+  const details = []
+  const seen = new Set()
+  let current = error
+
+  for (let depth = 0; current && depth < 5; depth += 1) {
+    if (typeof current === 'string') {
+      const text = current.trim()
+      if (text && !seen.has(text)) {
+        seen.add(text)
+        details.push(text)
+      }
+      break
+    }
+
+    if (!current || typeof current !== 'object') break
+
+    const message = typeof current.message === 'string' ? current.message.trim() : ''
+    const code = typeof current.code === 'string' ? current.code.trim() : ''
+
+    if (message && !seen.has(message)) {
+      seen.add(message)
+      details.push(message)
+    }
+    if (code && !seen.has(code)) {
+      seen.add(code)
+      details.push(code)
+    }
+
+    current = current.cause
+  }
+
+  return details
+}
+
+function formatNetworkFailureMessage(url, error) {
+  const details = collectNetworkErrorDetails(error)
+  const detailSummary = details.join(' | ')
+  const normalizedDetails = detailSummary.toLowerCase()
+  const isHttpsRequest = String(url || '').trim().toLowerCase().startsWith('https://')
+  const primaryDetail = details.find((detail) => detail.toLowerCase() !== 'fetch failed')
+  const detailSuffix = primaryDetail ? `底层错误：${truncateText(primaryDetail, 160)}` : ''
+
+  const tlsHandshakeFailed = isHttpsRequest && (
+    normalizedDetails.includes('tlsv1 unrecognized name') ||
+    normalizedDetails.includes('ssl alert number 112') ||
+    normalizedDetails.includes('alert handshake failure') ||
+    normalizedDetails.includes('unrecognized name') ||
+    normalizedDetails.includes('eproto') ||
+    normalizedDetails.includes('ssl routines')
+  )
+
+  if (tlsHandshakeFailed) {
+    return [
+      '上游 HTTPS/TLS 握手失败：当前环境无法与目标域名建立安全连接，请检查目标域名的证书、SNI 或反向代理 HTTPS 配置。',
+      detailSuffix,
+    ].filter(Boolean).join('\n')
+  }
+
+  if (isHttpsRequest && normalizedDetails.includes('fetch failed')) {
+    return [
+      '上游 HTTPS 请求失败：当前环境无法与目标接口建立连接，请检查域名解析、证书/SNI、反向代理或防火墙配置。',
+      detailSuffix,
+    ].filter(Boolean).join('\n')
+  }
+
+  return `上游请求失败：${detailSummary || (error instanceof Error ? error.message : String(error))}`
+}
+
 async function fetchWithTimeout(url, init, timeoutSeconds, secrets = []) {
   const controller = new AbortController()
   const timeoutId = setTimeout(() => controller.abort(), timeoutSeconds * 1000)
@@ -49,7 +118,7 @@ async function fetchWithTimeout(url, init, timeoutSeconds, secrets = []) {
   } catch (error) {
     const message = error?.name === 'AbortError'
       ? `上游请求超时：超过 ${timeoutSeconds} 秒未返回`
-      : `上游请求失败：${error instanceof Error ? error.message : String(error)}`
+      : formatNetworkFailureMessage(url, error)
     throw new ApiError('upstream_error', sanitizeErrorMessage(message, secrets), 502)
   } finally {
     clearTimeout(timeoutId)

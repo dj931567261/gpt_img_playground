@@ -15,7 +15,47 @@ export function createManagedKeySecret() {
   return `mgk_${crypto.randomBytes(24).toString('base64url')}`
 }
 
+function deriveManagedKeyCipherKey(secret) {
+  return crypto.createHash('sha256').update(String(secret || ''), 'utf8').digest()
+}
+
+export function encryptManagedKeySecret(value, secret) {
+  const encryptionSecret = String(secret || '')
+  if (!encryptionSecret) return null
+
+  const iv = crypto.randomBytes(12)
+  const cipher = crypto.createCipheriv('aes-256-gcm', deriveManagedKeyCipherKey(encryptionSecret), iv)
+  const encrypted = Buffer.concat([cipher.update(String(value || ''), 'utf8'), cipher.final()])
+  const authTag = cipher.getAuthTag()
+  return [iv, encrypted, authTag].map((part) => part.toString('base64url')).join('.')
+}
+
+export function decryptManagedKeySecret(payload, secret) {
+  const encryptionSecret = String(secret || '')
+  const text = String(payload || '')
+  if (!encryptionSecret || !text) return null
+
+  const parts = text.split('.')
+  if (parts.length !== 3) throw new Error('密文格式无效')
+  const [ivPart, encryptedPart, tagPart] = parts
+  const decipher = crypto.createDecipheriv(
+    'aes-256-gcm',
+    deriveManagedKeyCipherKey(encryptionSecret),
+    Buffer.from(ivPart, 'base64url'),
+  )
+  decipher.setAuthTag(Buffer.from(tagPart, 'base64url'))
+  const decrypted = Buffer.concat([
+    decipher.update(Buffer.from(encryptedPart, 'base64url')),
+    decipher.final(),
+  ])
+  return decrypted.toString('utf8')
+}
+
 export function hashManagedKey(value) {
+  return crypto.createHash('sha256').update(String(value), 'utf8').digest('hex')
+}
+
+export function hashSecretToken(value) {
   return crypto.createHash('sha256').update(String(value), 'utf8').digest('hex')
 }
 

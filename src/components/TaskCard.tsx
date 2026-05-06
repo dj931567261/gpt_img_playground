@@ -3,6 +3,7 @@ import type { TaskRecord } from '../types'
 import { useStore, getCachedImage, ensureImageCached, updateTaskInStore, retryTask } from '../store'
 import { formatImageRatio } from '../lib/size'
 import { ParamValue } from '../lib/paramDisplay'
+import { formatElapsedMs, getTaskElapsedMs } from '../lib/taskTiming'
 
 interface Props {
   task: TaskRecord
@@ -147,19 +148,7 @@ export default function TaskCard({
     }
   }, [thumbSrc])
 
-  const duration = (() => {
-    let seconds: number
-    if (task.status === 'running') {
-      seconds = Math.floor((now - task.createdAt) / 1000)
-    } else if (task.elapsed != null) {
-      seconds = Math.floor(task.elapsed / 1000)
-    } else {
-      return '00:00'
-    }
-    const mm = String(Math.floor(seconds / 60)).padStart(2, '0')
-    const ss = String(seconds % 60).padStart(2, '0')
-    return `${mm}:${ss}`
-  })()
+  const duration = formatElapsedMs(getTaskElapsedMs(task, now)) || '00:00'
   const aggregateActualParams = task.outputImages?.length
     ? { ...task.actualParams, n: task.outputImages.length }
     : task.actualParams
@@ -275,6 +264,7 @@ export default function TaskCard({
             <>
               <img
                 src={thumbSrc}
+                data-image-context-target="true"
                 className="w-full h-full object-cover"
                 loading="lazy"
                 alt=""

@@ -246,6 +246,35 @@ describe('managed generation service', () => {
     expect(log.errorMessage).not.toContain('sk-secret-upstream')
   })
 
+  it('surfaces HTTPS/TLS handshake failures with actionable diagnostics', async () => {
+    const created = createKey({
+      channel: {
+        upstreamApiUrl: 'https://tls-upstream.example.com/v1',
+      },
+      quotaTotal: 1,
+    })
+    const fetchError = new TypeError('fetch failed')
+    fetchError.cause = Object.assign(
+      new Error('write EPROTO tlsv1 unrecognized name:SSL alert number 112'),
+      { code: 'EPROTO' },
+    )
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(fetchError)
+
+    await expect(generateManagedImage(db, {
+      managedKey: created.managedKey,
+      prompt: 'prompt',
+      params: { n: 1, output_format: 'png' },
+    })).rejects.toMatchObject({
+      code: 'upstream_error',
+      message: expect.stringContaining('上游 HTTPS/TLS 握手失败'),
+    })
+
+    const [log] = db.listRequestLogs()
+    expect(log.errorMessage).toContain('上游 HTTPS/TLS 握手失败')
+    expect(log.errorMessage).toContain('证书、SNI')
+    expect(log.errorMessage).not.toContain('tls-upstream.example.com')
+  })
+
   it('rejects disabled keys and disabled channels before calling upstream', async () => {
     const keyDisabled = createKey({ quotaTotal: 1 })
     db.disableManagedKey(keyDisabled.id)

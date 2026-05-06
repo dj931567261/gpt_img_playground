@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_PARAMS, DEFAULT_SETTINGS } from '../types'
-import { callImageApi, fetchManagedKeyQuota } from './api'
+import { callImageApi, fetchImageJobResult, fetchImageJobStatus, fetchManagedKeyQuota, submitImageJob } from './api'
 
 describe('callImageApi', () => {
   afterEach(() => {
@@ -95,6 +95,38 @@ describe('callImageApi', () => {
     expect(fetchMock).toHaveBeenCalledWith(
       '/api-proxy/images/generations',
       expect.objectContaining({ method: 'POST' }),
+    )
+  })
+
+  it('forwards the current API URL to the same-origin proxy when API proxy is enabled', async () => {
+    vi.stubEnv('VITE_API_PROXY_AVAILABLE', 'true')
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      data: [{ b64_json: 'aW1hZ2U=' }],
+    }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+
+    await callImageApi({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        apiKey: 'test-key',
+        apiProxy: true,
+        baseUrl: 'https://newapi.unrecycle.me',
+      },
+      prompt: 'prompt',
+      params: { ...DEFAULT_PARAMS },
+      inputImageDataUrls: [],
+    })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api-proxy/v1/images/generations',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          'X-API-Base-URL': 'https://newapi.unrecycle.me',
+        }),
+      }),
     )
   })
 
@@ -271,5 +303,92 @@ describe('callImageApi', () => {
       enabled: true,
       channelEnabled: true,
     })
+  })
+})
+
+describe('image job API helpers', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllEnvs()
+  })
+
+  it('submits custom generation to the same-origin job backend', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      jobId: 'job_test',
+      jobSecret: 'secret_test',
+      status: 'queued',
+    }), {
+      status: 202,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+
+    const result = await submitImageJob({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        apiKey: 'sk-test',
+        baseUrl: 'https://newapi.unrecycle.me',
+        model: 'gpt-image-2',
+        apiMode: 'images',
+      },
+      prompt: 'prompt',
+      params: { ...DEFAULT_PARAMS },
+      inputImageDataUrls: ['data:image/png;base64,aW5wdXQ='],
+    })
+
+    const request = fetchMock.mock.calls[0]
+    expect(request[0]).toBe('/api/jobs/image')
+    expect((request[1] as RequestInit).method).toBe('POST')
+    expect(JSON.parse(String((request[1] as RequestInit).body))).toMatchObject({
+      generationMode: 'custom',
+      apiKey: 'sk-test',
+      baseUrl: 'https://newapi.unrecycle.me',
+      model: 'gpt-image-2',
+      apiMode: 'images',
+      prompt: 'prompt',
+      inputImageDataUrls: ['data:image/png;base64,aW5wdXQ='],
+      maskDataUrl: null,
+    })
+    expect(result).toEqual({
+      jobId: 'job_test',
+      jobSecret: 'secret_test',
+      status: 'queued',
+    })
+  })
+
+  it('polls job status and result from the same-origin backend', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1234567890)
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'job_test',
+        status: 'running',
+        createdAt: 1,
+        startedAt: 2,
+        finishedAt: null,
+        error: null,
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        images: ['data:image/png;base64,aW1hZ2U='],
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+
+    const status = await fetchImageJobStatus({ jobId: 'job_test', jobSecret: 'secret_test' }, 30)
+    const result = await fetchImageJobResult({ jobId: 'job_test', jobSecret: 'secret_test' }, 30)
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/jobs/job_test?secret=secret_test&_ts=1234567890')
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/jobs/job_test/result?secret=secret_test&_ts=1234567890')
+    expect(status).toMatchObject({
+      id: 'job_test',
+      status: 'running',
+      createdAt: 1,
+      startedAt: 2,
+      finishedAt: null,
+      error: null,
+    })
+    expect(result.images).toEqual(['data:image/png;base64,aW1hZ2U='])
   })
 })

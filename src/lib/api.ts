@@ -1,6 +1,6 @@
 import type { ApiMode, AppSettings, ImageApiResponse, ResponsesApiResponse, TaskParams } from '../types'
 import { dataUrlToBlob, imageDataUrlToPngBlob, maskDataUrlToPngBlob } from './canvasImage'
-import { buildApiUrl, isApiProxyAvailable, readClientDevProxyConfig } from './devProxy'
+import { buildApiUrl, isApiProxyAvailable, normalizeBaseUrl, readClientDevProxyConfig } from './devProxy'
 
 const MIME_MAP: Record<string, string> = {
   png: 'image/png',
@@ -247,6 +247,20 @@ function createRequestHeaders(settings: AppSettings): Record<string, string> {
   }
 }
 
+function createProxyRequestHeaders(
+  settings: AppSettings,
+  useApiProxy: boolean,
+): Record<string, string> {
+  if (!useApiProxy) return {}
+
+  const normalizedBaseUrl = normalizeBaseUrl(settings.baseUrl)
+  if (!normalizedBaseUrl) return {}
+
+  return {
+    'X-API-Base-URL': normalizedBaseUrl,
+  }
+}
+
 function createResponsesImageTool(
   params: TaskParams,
   isEdit: boolean,
@@ -315,6 +329,21 @@ export interface CallApiResult {
   revisedPrompts?: Array<string | undefined>
   /** 托管 Key 模式下的剩余额度 */
   quotaRemaining?: number
+}
+
+export interface ImageJobHandle {
+  jobId: string
+  jobSecret: string
+  status: 'queued' | 'running'
+}
+
+export interface ImageJobStatusResult {
+  id: string
+  status: 'queued' | 'running' | 'done' | 'error'
+  createdAt: number
+  startedAt: number | null
+  finishedAt: number | null
+  error: string | null
 }
 
 export interface ManagedKeyQuotaResult {
@@ -394,6 +423,176 @@ export async function callImageApi(opts: CallApiOptions): Promise<CallApiResult>
   return opts.settings.apiMode === 'responses'
     ? callResponsesImageApi(opts)
     : callImagesApi(opts)
+}
+
+function createImageJobRequestBody(opts: CallApiOptions): Record<string, unknown> {
+  const { settings, prompt, params, inputImageDataUrls, maskDataUrl } = opts
+  const baseBody: Record<string, unknown> = {
+    generationMode: settings.generationMode,
+    prompt,
+    params,
+    inputImageDataUrls,
+    maskDataUrl: maskDataUrl ?? null,
+    timeoutSeconds: settings.timeout,
+  }
+
+  if (settings.generationMode === 'managed') {
+    baseBody.managedKey = settings.managedKey
+    return baseBody
+  }
+
+  baseBody.apiKey = settings.apiKey
+  baseBody.baseUrl = settings.baseUrl
+  baseBody.model = settings.model
+  baseBody.apiMode = settings.apiMode
+  baseBody.codexCli = settings.codexCli
+  return baseBody
+}
+
+function isValidImageJobStatus(value: unknown): value is ImageJobStatusResult['status'] {
+  return value === 'queued' || value === 'running' || value === 'done' || value === 'error'
+}
+
+function getLocalJobFailureReasons(path: string): string[] {
+  return [
+    '当前部署没有启动内置后端，或 Node 后端服务不可用',
+    `反向代理没有把 ${path} 转发到当前应用后端`,
+    '服务器重启、网络异常，或浏览器/平台中断了当前请求',
+  ]
+}
+
+function buildJobQuery(
+  path: string,
+  job: Pick<ImageJobHandle, 'jobId' | 'jobSecret'>,
+  cacheBust = false,
+): string {
+  const params = new URLSearchParams({ secret: job.jobSecret })
+  if (cacheBust) {
+    params.set('_ts', String(Date.now()))
+  }
+  return `${path}/${encodeURIComponent(job.jobId)}?${params.toString()}`
+}
+
+export async function submitImageJob(opts: CallApiOptions): Promise<ImageJobHandle> {
+  const { settings } = opts
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), settings.timeout * 1000)
+
+  try {
+    const response = await fetchWithFriendlyErrors('/api/jobs/image', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store, no-cache, max-age=0',
+        Pragma: 'no-cache',
+      },
+      cache: 'no-store',
+      body: JSON.stringify(createImageJobRequestBody(opts)),
+      signal: controller.signal,
+    }, {
+      operation: '服务端任务提交',
+      timeoutSeconds: settings.timeout,
+      failureReasons: getLocalJobFailureReasons('/api/jobs/image'),
+    })
+
+    if (!response.ok) {
+      throw new Error(await getApiErrorMessage(response))
+    }
+
+    const payload = await response.json() as Partial<ImageJobHandle>
+    const jobId = typeof payload.jobId === 'string' ? payload.jobId.trim() : ''
+    const jobSecret = typeof payload.jobSecret === 'string' ? payload.jobSecret.trim() : ''
+    const status = payload.status === 'running' ? 'running' : 'queued'
+    if (!jobId || !jobSecret) {
+      throw new Error('服务端未返回有效的任务凭证')
+    }
+
+    return { jobId, jobSecret, status }
+  } finally {
+    clearTimeout(timeoutId)
+  }
+}
+
+export async function fetchImageJobStatus(
+  job: Pick<ImageJobHandle, 'jobId' | 'jobSecret'>,
+  timeout: number,
+): Promise<ImageJobStatusResult> {
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), timeout * 1000)
+
+  try {
+    const requestUrl = buildJobQuery('/api/jobs', job, true)
+    const response = await fetchWithFriendlyErrors(requestUrl, {
+      method: 'GET',
+      headers: {
+        'Cache-Control': 'no-store, no-cache, max-age=0',
+        Pragma: 'no-cache',
+      },
+      cache: 'no-store',
+      signal: controller.signal,
+    }, {
+      operation: '服务端任务状态查询',
+      timeoutSeconds: timeout,
+      failureReasons: getLocalJobFailureReasons('/api/jobs/:id'),
+    })
+
+    if (!response.ok) {
+      throw new Error(await getApiErrorMessage(response))
+    }
+
+    const payload = await response.json() as Partial<ImageJobStatusResult>
+    if (!isValidImageJobStatus(payload.status) || typeof payload.id !== 'string') {
+      throw new Error('服务端返回了无效的任务状态')
+    }
+
+    return {
+      id: payload.id,
+      status: payload.status,
+      createdAt: typeof payload.createdAt === 'number' ? payload.createdAt : Date.now(),
+      startedAt: typeof payload.startedAt === 'number' ? payload.startedAt : null,
+      finishedAt: typeof payload.finishedAt === 'number' ? payload.finishedAt : null,
+      error: typeof payload.error === 'string' ? payload.error : null,
+    }
+  } finally {
+    clearTimeout(timeoutId)
+  }
+}
+
+export async function fetchImageJobResult(
+  job: Pick<ImageJobHandle, 'jobId' | 'jobSecret'>,
+  timeout: number,
+): Promise<CallApiResult> {
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), timeout * 1000)
+
+  try {
+    const requestUrl = buildJobQuery('/api/jobs', job, true).replace(/\?/, '/result?')
+    const response = await fetchWithFriendlyErrors(requestUrl, {
+      method: 'GET',
+      headers: {
+        'Cache-Control': 'no-store, no-cache, max-age=0',
+        Pragma: 'no-cache',
+      },
+      cache: 'no-store',
+      signal: controller.signal,
+    }, {
+      operation: '服务端任务结果获取',
+      timeoutSeconds: timeout,
+      failureReasons: getLocalJobFailureReasons('/api/jobs/:id/result'),
+    })
+
+    if (!response.ok) {
+      throw new Error(await getApiErrorMessage(response))
+    }
+
+    const payload = await response.json() as CallApiResult
+    if (!Array.isArray(payload.images) || !payload.images.length) {
+      throw new Error('服务端任务未返回图片数据')
+    }
+    return payload
+  } finally {
+    clearTimeout(timeoutId)
+  }
 }
 
 export async function fetchManagedKeyQuota(
@@ -549,6 +748,7 @@ async function callImagesApiSingle(opts: CallApiOptions): Promise<CallApiResult>
   const proxyConfig = readClientDevProxyConfig()
   const useApiProxy = settings.apiProxy && isApiProxyAvailable(proxyConfig)
   const requestHeaders = createRequestHeaders(settings)
+  const proxyRequestHeaders = createProxyRequestHeaders(settings, useApiProxy)
 
   const controller = new AbortController()
   const timeoutId = setTimeout(() => controller.abort(), settings.timeout * 1000)
@@ -606,7 +806,10 @@ async function callImagesApiSingle(opts: CallApiOptions): Promise<CallApiResult>
       const requestUrl = buildApiUrl(settings.baseUrl, 'images/edits', proxyConfig, useApiProxy)
       response = await fetchWithFriendlyErrors(requestUrl, {
         method: 'POST',
-        headers: requestHeaders,
+        headers: {
+          ...requestHeaders,
+          ...proxyRequestHeaders,
+        },
         cache: 'no-store',
         body: formData,
         signal: controller.signal,
@@ -640,6 +843,7 @@ async function callImagesApiSingle(opts: CallApiOptions): Promise<CallApiResult>
         method: 'POST',
         headers: {
           ...requestHeaders,
+          ...proxyRequestHeaders,
           'Content-Type': 'application/json',
         },
         cache: 'no-store',
@@ -736,6 +940,7 @@ async function callResponsesImageApiSingle(opts: CallApiOptions): Promise<CallAp
   const proxyConfig = readClientDevProxyConfig()
   const useApiProxy = settings.apiProxy && isApiProxyAvailable(proxyConfig)
   const requestHeaders = createRequestHeaders(settings)
+  const proxyRequestHeaders = createProxyRequestHeaders(settings, useApiProxy)
   const controller = new AbortController()
   const timeoutId = setTimeout(() => controller.abort(), settings.timeout * 1000)
 
@@ -761,6 +966,7 @@ async function callResponsesImageApiSingle(opts: CallApiOptions): Promise<CallAp
       method: 'POST',
       headers: {
         ...requestHeaders,
+        ...proxyRequestHeaders,
         'Content-Type': 'application/json',
       },
       cache: 'no-store',
