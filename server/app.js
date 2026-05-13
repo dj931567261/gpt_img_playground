@@ -233,7 +233,7 @@ async function handleAdminApi(req, res, url, db, adminToken) {
   }
 
   if (channelMatch && req.method === 'DELETE') {
-    return sendJson(res, 200, db.disableUpstreamChannel(channelMatch[1]))
+    return sendJson(res, 200, db.deleteUpstreamChannel(channelMatch[1]))
   }
 
   if (url.pathname === '/api/admin/managed-keys' && req.method === 'GET') {
@@ -242,6 +242,29 @@ async function handleAdminApi(req, res, url, db, adminToken) {
 
   if (url.pathname === '/api/admin/managed-keys' && req.method === 'POST') {
     return sendJson(res, 201, db.createManagedKey(await readJson(req)))
+  }
+
+  if (url.pathname === '/api/admin/stats' && req.method === 'GET') {
+    return sendJson(res, 200, db.getAdminStats({
+      timezoneOffsetMinutes: url.searchParams.get('timezoneOffsetMinutes'),
+    }))
+  }
+
+  if (url.pathname === '/api/admin/examples' && req.method === 'GET') {
+    return sendJson(res, 200, db.listAdminImageExamples())
+  }
+
+  if (url.pathname === '/api/admin/examples' && req.method === 'POST') {
+    return sendJson(res, 201, db.createImageExample(await readJson(req)))
+  }
+
+  const exampleMatch = url.pathname.match(/^\/api\/admin\/examples\/([^/]+)$/)
+  if (exampleMatch && req.method === 'PATCH') {
+    return sendJson(res, 200, db.updateImageExample(exampleMatch[1], await readJson(req)))
+  }
+
+  if (exampleMatch && req.method === 'DELETE') {
+    return sendJson(res, 200, db.deleteImageExample(exampleMatch[1]))
   }
 
   const keyMatch = url.pathname.match(/^\/api\/admin\/managed-keys\/([^/]+)$/)
@@ -254,11 +277,29 @@ async function handleAdminApi(req, res, url, db, adminToken) {
   }
 
   if (keyMatch && req.method === 'DELETE') {
-    return sendJson(res, 200, db.disableManagedKey(keyMatch[1]))
+    return sendJson(res, 200, db.deleteManagedKey(keyMatch[1]))
   }
 
   if (url.pathname === '/api/admin/request-logs' && req.method === 'GET') {
-    return sendJson(res, 200, db.listRequestLogs(url.searchParams.get('limit') || 100))
+    return sendJson(res, 200, db.listRequestLogsPage({
+      page: url.searchParams.get('page') || 1,
+      pageSize: url.searchParams.get('pageSize') || url.searchParams.get('limit') || 20,
+      managedKeyId: url.searchParams.get('managedKeyId') || '',
+      upstreamChannelId: url.searchParams.get('upstreamChannelId') || '',
+    }))
+  }
+
+  throw new ApiError('not_found', '接口不存在', 404)
+}
+
+async function handleExamplesApi(req, res, url, db) {
+  if (url.pathname === '/api/examples' && req.method === 'GET') {
+    return sendJson(res, 200, db.listPublicImageExamples())
+  }
+
+  const clickMatch = url.pathname.match(/^\/api\/examples\/([^/]+)\/click$/)
+  if (clickMatch && req.method === 'POST') {
+    return sendJson(res, 200, db.incrementImageExampleClick(clickMatch[1]))
   }
 
   throw new ApiError('not_found', '接口不存在', 404)
@@ -303,6 +344,10 @@ async function handleRequest(req, res, { db, distDir, adminToken, env, jobServic
     if (url.pathname === '/api/managed/quota' && req.method === 'POST') {
       const result = inspectManagedKeyQuota(db, await readJson(req))
       return sendJson(res, 200, result)
+    }
+
+    if (url.pathname === '/api/examples' || url.pathname.startsWith('/api/examples/')) {
+      return await handleExamplesApi(req, res, url, db)
     }
 
     if (url.pathname.startsWith('/api/jobs/')) {

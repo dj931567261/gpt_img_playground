@@ -1,9 +1,12 @@
 export class ApiError extends Error {
-  constructor(code, message, status = 400) {
+  constructor(code, message, status = 400, options = {}) {
     super(message)
     this.name = 'ApiError'
     this.code = code
     this.status = status
+    this.publicMessage = typeof options.publicMessage === 'string' && options.publicMessage.trim()
+      ? options.publicMessage.trim()
+      : null
   }
 }
 
@@ -17,7 +20,7 @@ export function errorBody(error) {
   return {
     error: {
       code: apiError.code,
-      message: apiError.message,
+      message: apiError.publicMessage || apiError.message,
     },
   }
 }

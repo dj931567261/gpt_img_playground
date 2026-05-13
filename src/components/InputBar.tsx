@@ -4,6 +4,11 @@ import { useStore, submitTask, addImageFromFile, updateTaskInStore, removeMultip
 import { DEFAULT_PARAMS } from '../types'
 import { normalizeImageSize } from '../lib/size'
 import { createMaskPreviewDataUrl } from '../lib/canvasImage'
+import {
+  SUPPORTED_INPUT_IMAGE_ACCEPT,
+  SUPPORTED_INPUT_IMAGE_FORMAT_LABEL,
+  isSupportedInputImageMimeType,
+} from '../lib/imageInput'
 import Select from './Select'
 import SizePickerModal from './SizePickerModal'
 import ViewportTooltip from './ViewportTooltip'
@@ -344,12 +349,23 @@ export default function InputBar() {
       }
 
       const remaining = API_MAX_IMAGES - currentCount
-      const accepted = Array.from(files).filter((f) => f.type.startsWith('image/'))
+      const allFiles = Array.from(files)
+      const accepted = allFiles.filter((file) => isSupportedInputImageMimeType(file.type))
       const toAdd = accepted.slice(0, remaining)
       const discarded = accepted.length - toAdd.length
+      const unsupported = allFiles.length - accepted.length
 
       for (const file of toAdd) {
         await addImageFromFile(file)
+      }
+
+      if (unsupported > 0) {
+        useStore.getState().showToast(
+          unsupported === allFiles.length
+            ? `仅支持 ${SUPPORTED_INPUT_IMAGE_FORMAT_LABEL} 图片`
+            : `已忽略 ${unsupported} 个不支持的文件，仅支持 ${SUPPORTED_INPUT_IMAGE_FORMAT_LABEL} 图片`,
+          'error',
+        )
       }
 
       if (discarded > 0) {
@@ -1212,7 +1228,7 @@ export default function InputBar() {
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*"
+            accept={SUPPORTED_INPUT_IMAGE_ACCEPT}
             multiple
             className="hidden"
             onChange={handleFileUpload}

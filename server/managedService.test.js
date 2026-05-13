@@ -125,7 +125,8 @@ describe('managed generation service', () => {
     expect(created.managedKey).toMatch(/^mgk_/)
     expect(created.keyPrefix).toMatch(/^mgk_/)
     expect(created.channelId).toBe(channel.id)
-    expect(created.channelName).toBe('primary channel')
+    expect(created.channelName).toBe('全部启用渠道轮询（1 个）')
+    expect(created.availableChannelCount).toBe(1)
     expect(created.upstreamApiKey).toBeUndefined()
     expect(created.upstreamApiKeyMasked).toBeUndefined()
     expect(created.upstreamApiUrl).toBeUndefined()
@@ -140,7 +141,7 @@ describe('managed generation service', () => {
     expect(JSON.stringify(keys)).not.toContain('https://api.example.com')
   })
 
-  it('rejects legacy upstream config fields on managed key create/update', () => {
+  it('rejects upstream config fields on managed key create/update', () => {
     const channel = createChannel()
 
     expect(() => db.createManagedKey({
@@ -153,11 +154,14 @@ describe('managed generation service', () => {
 
     const created = createKey({ channelId: channel.id })
     expect(() => db.updateManagedKey(created.id, {
-      apiMode: 'responses',
+      upstreamApiUrl: 'https://should-not-pass.example.com/v1',
+    })).toThrow(/不能提交上游配置字段/)
+    expect(() => db.updateManagedKey(created.id, {
+      apiMode: 'images',
     })).toThrow(/不能提交上游配置字段/)
   })
 
-  it('uses the key-associated channel for upstream calls and refunds partial success without logging secrets', async () => {
+  it('uses matching enabled channels for upstream calls and refunds partial success without logging secrets', async () => {
     const channel = createChannel()
     const created = createKey({ channelId: channel.id, quotaTotal: 2 })
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
@@ -180,7 +184,7 @@ describe('managed generation service', () => {
 
     const [key] = db.listManagedKeys()
     expect(key.quotaRemaining).toBe(1)
-    expect(key.channelName).toBe('primary channel')
+    expect(key.channelName).toBe('全部启用渠道轮询（1 个）')
 
     const [log] = db.listRequestLogs()
     expect(log.status).toBe('success')
@@ -193,6 +197,79 @@ describe('managed generation service', () => {
     expect(JSON.stringify(log)).not.toContain('sensitive full prompt')
     expect(JSON.stringify(log)).not.toContain('data:image')
     expect(JSON.stringify(log)).not.toContain('sk-secret-upstream')
+  })
+
+  it('falls back to the next matching enabled channel when the first one fails', async () => {
+    const primaryChannel = createChannel({
+      name: 'primary channel',
+      upstreamApiUrl: 'https://first.example.com/v1',
+      upstreamApiKey: 'sk-first-secret',
+    })
+    const backupChannel = createChannel({
+      name: 'backup channel',
+      upstreamApiUrl: 'https://second.example.com/v1',
+      upstreamApiKey: 'sk-second-secret',
+    })
+    const created = createKey({ channelId: primaryChannel.id, quotaTotal: 1 })
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        error: { message: 'temporary upstream failure' },
+      }), { status: 500, statusText: 'Server Error', headers: { 'Content-Type': 'application/json' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        data: [{ b64_json: 'YmFja3Vw' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+
+    const result = await generateManagedImage(db, {
+      managedKey: created.managedKey,
+      prompt: 'fallback prompt',
+      params: { n: 1, output_format: 'png' },
+    })
+
+    expect(result.images).toEqual(['data:image/png;base64,YmFja3Vw'])
+    expect(fetchMock).toHaveBeenNthCalledWith(1, 'https://first.example.com/v1/images/generations', expect.objectContaining({
+      headers: expect.objectContaining({ Authorization: 'Bearer sk-first-secret' }),
+    }))
+    expect(fetchMock).toHaveBeenNthCalledWith(2, 'https://second.example.com/v1/images/generations', expect.objectContaining({
+      headers: expect.objectContaining({ Authorization: 'Bearer sk-second-secret' }),
+    }))
+
+    const [log] = db.listRequestLogs()
+    expect(log.status).toBe('success')
+    expect(log.upstreamChannelId).toBe(backupChannel.id)
+    expect(log.upstreamChannelName).toBe('backup channel')
+  })
+
+  it('tries higher weight channels before lower weight channels', async () => {
+    const lowChannel = createChannel({
+      name: 'low weight channel',
+      upstreamApiUrl: 'https://low.example.com/v1',
+      upstreamApiKey: 'sk-low-secret',
+      weight: 1,
+    })
+    const highChannel = createChannel({
+      name: 'high weight channel',
+      upstreamApiUrl: 'https://high.example.com/v1',
+      upstreamApiKey: 'sk-high-secret',
+      weight: 10,
+    })
+    const created = createKey({ channelId: lowChannel.id, quotaTotal: 1 })
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+      data: [{ b64_json: 'aW1hZ2U=' }],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+
+    const result = await generateManagedImage(db, {
+      managedKey: created.managedKey,
+      prompt: 'weighted prompt',
+      params: { n: 1, output_format: 'png' },
+    })
+
+    expect(result.images).toEqual(['data:image/png;base64,aW1hZ2U='])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledWith('https://high.example.com/v1/images/generations', expect.any(Object))
+
+    const [log] = db.listRequestLogs()
+    expect(log.upstreamChannelId).toBe(highChannel.id)
+    expect(log.upstreamChannelName).toBe('high weight channel')
   })
 
   it('refunds quota and strips upstream response details from request logs', async () => {
@@ -219,6 +296,57 @@ describe('managed generation service', () => {
     expect(log.errorMessage).not.toContain('sk-secret-upstream')
     expect(log.errorMessage).not.toContain('unique-sensitive')
     expect(log.errorMessage).not.toContain('data:image')
+  })
+
+  it('summarizes HTML upstream error pages without leaking markup', async () => {
+    const subapi = createChannel({
+      name: 'subapi',
+      upstreamApiUrl: 'https://subapi.example.com/v1',
+      upstreamApiKey: 'sk-subapi-secret',
+    })
+    createChannel({
+      name: 'otherLLm',
+      upstreamApiUrl: 'https://other.example.com/v1',
+      upstreamApiKey: 'sk-other-secret',
+    })
+    createChannel({
+      name: 'cpaUS',
+      upstreamApiUrl: 'https://cpa.example.com/v1',
+      upstreamApiKey: 'sk-cpa-secret',
+    })
+    const created = createKey({ channelId: subapi.id, quotaTotal: 1 })
+    const html = '<!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]--><body>cloudflare</body>'
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(html, { status: 504, statusText: 'Gateway Timeout' }))
+      .mockResolvedValueOnce(new Response(html, { status: 524, statusText: '<none>' }))
+      .mockResolvedValueOnce(new Response('rate limit', { status: 429, statusText: 'Too Many Requests' }))
+
+    let thrown
+    try {
+      await generateManagedImage(db, {
+        managedKey: created.managedKey,
+        prompt: 'prompt',
+        params: { n: 1, output_format: 'png' },
+      })
+    } catch (error) {
+      thrown = error
+    }
+
+    expect(thrown).toMatchObject({ code: 'upstream_error' })
+    expect(thrown.publicMessage).toBe('图片生成暂时失败。系统已尝试所有可用渠道，请稍后重试；如果连续失败，可以调整提示词、图片尺寸或参考图后再试。')
+    expect(thrown.message).toContain('- subapi: 上游 API 返回错误（HTTP 504 Gateway Timeout，上游网关超时）')
+    expect(thrown.message).toContain('- otherLLm: 上游 API 返回错误（HTTP 524，Cloudflare 处理超时）')
+    expect(thrown.message).toContain('- cpaUS: 上游 API 返回错误（HTTP 429 Too Many Requests，上游限流或额度不足）')
+    expect(thrown.message).not.toContain('<html')
+    expect(thrown.message).not.toContain('<!--[if')
+    expect(thrown.message).not.toContain('<none>')
+
+    const [log] = db.listRequestLogs()
+    expect(log.errorMessage).toContain('已尝试 3 个启用渠道，均失败')
+    expect(log.errorMessage).toContain('- subapi: 上游 API 返回错误（HTTP 504 Gateway Timeout，上游网关超时）')
+    expect(log.errorMessage).not.toContain('<html')
+    expect(log.errorMessage).not.toContain('<!--[if')
+    expect(log.errorMessage).not.toContain('<none>')
   })
 
   it('redacts upstream URLs from fetch failure errors and logs', async () => {
@@ -278,8 +406,22 @@ describe('managed generation service', () => {
   it('rejects disabled keys and disabled channels before calling upstream', async () => {
     const keyDisabled = createKey({ quotaTotal: 1 })
     db.disableManagedKey(keyDisabled.id)
-    const disabledChannel = createChannel({ name: 'disabled channel', enabled: false, upstreamApiKey: 'sk-disabled-channel' })
-    const channelDisabledKey = createKey({ channelId: disabledChannel.id, quotaTotal: 1 })
+    for (const channel of db.listUpstreamChannels()) {
+      db.disableUpstreamChannel(channel.id)
+    }
+    const disabledChannel = createChannel({
+      name: 'disabled channel',
+      upstreamApiKey: 'sk-disabled-channel',
+      apiMode: 'responses',
+      codexCli: true,
+      defaultModel: 'gpt-5.5',
+    })
+    const channelDisabledKey = createKey({
+      channelId: disabledChannel.id,
+      quotaTotal: 1,
+      model: 'gpt-5.5',
+    })
+    db.disableUpstreamChannel(disabledChannel.id)
     const fetchMock = vi.spyOn(globalThis, 'fetch')
 
     await expect(generateManagedImage(db, {
@@ -312,7 +454,7 @@ describe('managed generation service', () => {
     expect(channel.name).toContain('迁移渠道')
     expect(channel.upstreamApiKeyMasked).toBe('sk-***cret')
     expect(key.channelId).toBe(channel.id)
-    expect(key.channelName).toBe(channel.name)
+    expect(key.channelName).toBe('全部启用渠道轮询（1 个）')
 
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
       data: [{ b64_json: 'bGVnYWN5' }],

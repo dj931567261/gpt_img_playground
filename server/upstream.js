@@ -19,6 +19,128 @@ function buildApiUrl(baseUrl, path) {
   return `${normalizeBaseUrl(baseUrl)}/${path.replace(/^\/+/, '')}`
 }
 
+function shouldLogUpstreamDebug(key) {
+  const setting = String(process.env.UPSTREAM_DEBUG_LOG || '').trim().toLowerCase()
+  if (!setting || setting === '0' || setting === 'false' || setting === 'off') return false
+  if (setting === '1' || setting === 'true' || setting === 'all' || setting === '*') return true
+
+  const channelName = String(key?.channelName || '').trim().toLowerCase()
+  const channelId = String(key?.channelId || '').trim().toLowerCase()
+  return setting
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .some((item) => item === channelName || item === channelId)
+}
+
+function truncateDebugValue(value, maxLength = 240) {
+  const text = String(value ?? '')
+  return text.length > maxLength ? `${text.slice(0, maxLength)}...<truncated ${text.length - maxLength} chars>` : text
+}
+
+function redactDebugImage(value) {
+  const text = String(value || '')
+  const match = text.match(/^(data:image\/[a-z0-9.+-]+(?:;[^,]*)?,)([\s\S]*)$/i)
+  if (!match) return truncateDebugValue(text)
+
+  const payload = match[2] || ''
+  return `${match[1]}${payload.slice(0, 40)}...<truncated base64 ${Math.max(0, payload.length - 40)} chars>`
+}
+
+function sanitizeDebugValue(value) {
+  if (typeof value === 'string') {
+    if (/^data:image\//i.test(value)) return redactDebugImage(value)
+    return truncateDebugValue(value, 2000)
+  }
+  if (Array.isArray(value)) return value.map((item) => sanitizeDebugValue(item))
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, sanitizeDebugValue(item)]))
+  }
+  return value
+}
+
+function getDataUrlMeta(dataUrl) {
+  const text = String(dataUrl || '')
+  const match = text.match(/^data:([^;,]+)?(?:;[^,]*)?,([\s\S]*)$/)
+  return {
+    mime: match?.[1] || '',
+    base64Chars: match?.[2]?.length || 0,
+    preview: redactDebugImage(text),
+  }
+}
+
+function createDebugContext(key, requestUrl, mode, requestBody) {
+  return {
+    channelId: key?.channelId || null,
+    channelName: key?.channelName || null,
+    apiMode: key?.apiMode || null,
+    codexCli: Boolean(key?.codexCli),
+    model: key?.model || null,
+    mode,
+    url: requestUrl,
+    requestBody: sanitizeDebugValue(requestBody),
+  }
+}
+
+function createImagesDebugBody({ key, prompt, params, inputImageDataUrls, maskDataUrl, isEdit }) {
+  const requestPrompt = key.codexCli ? `Use the following text as the complete prompt. Do not rewrite it:\n${prompt}` : prompt
+  const body = {
+    model: key.model,
+    prompt: requestPrompt,
+    size: params.size,
+    output_format: params.output_format,
+    moderation: params.moderation,
+  }
+  if (!key.codexCli) body.quality = params.quality
+  if (params.output_format !== 'png' && params.output_compression != null) {
+    body.output_compression = params.output_compression
+  }
+  if (params.n > 1) body.n = params.n
+  if (isEdit) {
+    body.image = inputImageDataUrls.map((dataUrl, index) => ({
+      field: 'image[]',
+      filename: `input-${index + 1}.${(getDataUrlMeta(dataUrl).mime.split('/')[1] || 'png')}`,
+      ...getDataUrlMeta(dataUrl),
+    }))
+    if (maskDataUrl) {
+      body.mask = {
+        field: 'mask',
+        filename: 'mask.png',
+        ...getDataUrlMeta(maskDataUrl),
+      }
+    }
+  }
+  return body
+}
+
+function createResponseSummaryFromText(text, contentType = '') {
+  const trimmed = String(text || '').trim()
+  if (!trimmed) return ''
+  if (contentType.toLowerCase().includes('application/json')) {
+    try {
+      return sanitizeDebugValue(JSON.parse(trimmed))
+    } catch {
+      // 不是合法 JSON 时走文本截断。
+    }
+  }
+  return truncateDebugValue(trimmed, 4000)
+}
+
+async function readResponseForDebug(response) {
+  const text = await response.text()
+  return {
+    text,
+    summary: createResponseSummaryFromText(text, response.headers.get('content-type') || ''),
+  }
+}
+
+function logUpstreamDebugFailure(context, details) {
+  console.error('[upstream-debug] image request failed', JSON.stringify({
+    ...context,
+    ...details,
+  }, null, 2))
+}
+
 function isHttpUrl(value) {
   return typeof value === 'string' && /^https?:\/\//i.test(value)
 }
@@ -133,9 +255,51 @@ function createRequestHeaders(upstreamKey) {
   }
 }
 
+function getUpstreamStatusSummary(status) {
+  switch (Number(status)) {
+    case 400:
+      return '请求参数不被上游接受'
+    case 401:
+    case 403:
+      return '上游鉴权失败，请检查该渠道 API Key 或权限'
+    case 408:
+    case 504:
+      return '上游网关超时'
+    case 429:
+      return '上游限流或额度不足'
+    case 500:
+      return '上游服务内部错误'
+    case 502:
+      return '上游网关错误'
+    case 503:
+      return '上游服务暂时不可用'
+    case 524:
+      return 'Cloudflare 处理超时'
+    default:
+      return ''
+  }
+}
+
+function getUpstreamStatusLine(response) {
+  const rawStatusText = String(response.statusText || '').trim()
+  const statusText = rawStatusText && rawStatusText !== '<none>' ? ` ${rawStatusText}` : ''
+  const summary = getUpstreamStatusSummary(response.status)
+  return `上游 API 返回错误（HTTP ${response.status}${statusText}${summary ? `，${summary}` : ''}）`
+}
+
+function looksLikeHtmlErrorPage(text) {
+  const sample = String(text || '').slice(0, 1200).toLowerCase()
+  return (
+    sample.includes('<!doctype') ||
+    sample.includes('<html') ||
+    sample.includes('<head') ||
+    sample.includes('<body') ||
+    sample.includes('<!--[if')
+  )
+}
+
 async function getUpstreamErrorMessage(response, secrets = []) {
-  const statusText = response.statusText ? ` ${response.statusText}` : ''
-  const lines = [`上游 API 返回错误（HTTP ${response.status}${statusText}）`]
+  const lines = [getUpstreamStatusLine(response)]
   try {
     const text = await response.text()
     const trimmed = text.trim()
@@ -152,7 +316,11 @@ async function getUpstreamErrorMessage(response, secrets = []) {
       } catch {
         // 非 JSON 时使用截断后的文本。
       }
-      lines.push(`原因：${extracted || truncateText(trimmed)}`)
+      if (extracted) {
+        lines.push(`原因：${extracted}`)
+      } else if (!looksLikeHtmlErrorPage(trimmed)) {
+        lines.push(`原因：${truncateText(trimmed.replace(/\s+/g, ' '))}`)
+      }
     }
   } catch {
     lines.push('原因：响应内容读取失败')
@@ -290,8 +458,13 @@ async function callImagesSingle({ key, prompt, params, inputImageDataUrls, maskD
   const mime = MIME_MAP[params.output_format] || 'image/png'
   const secrets = [key.upstreamApiKey]
   const headers = createRequestHeaders(key.upstreamApiKey)
+  const debugEnabled = shouldLogUpstreamDebug(key)
+  const debugBody = debugEnabled
+    ? createImagesDebugBody({ key, prompt, params, inputImageDataUrls, maskDataUrl, isEdit })
+    : null
   let requestUrl
   let response
+  let debugContext
 
   if (isEdit) {
     const formData = new FormData()
@@ -314,6 +487,7 @@ async function callImagesSingle({ key, prompt, params, inputImageDataUrls, maskD
     if (maskDataUrl) formData.append('mask', dataUrlToBlob(maskDataUrl), 'mask.png')
 
     requestUrl = buildApiUrl(key.upstreamApiUrl, 'images/edits')
+    if (debugEnabled) debugContext = createDebugContext(key, requestUrl, 'images/edits', debugBody)
     response = await fetchWithTimeout(requestUrl, {
       method: 'POST',
       headers,
@@ -335,6 +509,7 @@ async function callImagesSingle({ key, prompt, params, inputImageDataUrls, maskD
     if (params.n > 1) body.n = params.n
 
     requestUrl = buildApiUrl(key.upstreamApiUrl, 'images/generations')
+    if (debugEnabled) debugContext = createDebugContext(key, requestUrl, 'images/generations', debugBody)
     response = await fetchWithTimeout(requestUrl, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
@@ -343,8 +518,48 @@ async function callImagesSingle({ key, prompt, params, inputImageDataUrls, maskD
     }, timeoutSeconds, [...secrets, requestUrl])
   }
 
-  if (!response.ok) throw new ApiError('upstream_error', await getUpstreamErrorMessage(response, secrets), 502)
-  return parseImagesPayload(await response.json(), mime, timeoutSeconds, secrets)
+  if (!response.ok) {
+    if (debugEnabled && debugContext) {
+      try {
+        const responseDebug = await readResponseForDebug(response.clone())
+        logUpstreamDebugFailure(debugContext, {
+          response: {
+            status: response.status,
+            statusText: response.statusText,
+            headers: Object.fromEntries(response.headers.entries()),
+            body: responseDebug.summary,
+          },
+        })
+      } catch (debugError) {
+        logUpstreamDebugFailure(debugContext, {
+          response: {
+            status: response.status,
+            statusText: response.statusText,
+            debugError: debugError instanceof Error ? debugError.message : String(debugError),
+          },
+        })
+      }
+    }
+    throw new ApiError('upstream_error', await getUpstreamErrorMessage(response, secrets), 502)
+  }
+
+  const payload = await response.json()
+  try {
+    return await parseImagesPayload(payload, mime, timeoutSeconds, secrets)
+  } catch (error) {
+    if (debugEnabled && debugContext) {
+      logUpstreamDebugFailure(debugContext, {
+        response: {
+          status: response.status,
+          statusText: response.statusText,
+          headers: Object.fromEntries(response.headers.entries()),
+          body: sanitizeDebugValue(payload),
+        },
+        parseError: error instanceof Error ? error.message : String(error),
+      })
+    }
+    throw error
+  }
 }
 
 async function callImagesApi({ key, prompt, params, inputImageDataUrls, maskDataUrl, timeoutSeconds }) {
@@ -377,6 +592,8 @@ async function callResponsesSingle({ key, prompt, params, inputImageDataUrls, ma
   }
 
   const requestUrl = buildApiUrl(key.upstreamApiUrl, 'responses')
+  const debugEnabled = shouldLogUpstreamDebug(key)
+  const debugContext = debugEnabled ? createDebugContext(key, requestUrl, 'responses', body) : null
   const response = await fetchWithTimeout(requestUrl, {
     method: 'POST',
     headers: { ...createRequestHeaders(key.upstreamApiKey), 'Content-Type': 'application/json' },
@@ -384,8 +601,49 @@ async function callResponsesSingle({ key, prompt, params, inputImageDataUrls, ma
     body: JSON.stringify(body),
   }, timeoutSeconds, [...secrets, requestUrl])
 
-  if (!response.ok) throw new ApiError('upstream_error', await getUpstreamErrorMessage(response, secrets), 502)
-  const imageResults = parseResponsesImageResults(await response.json(), mime)
+  if (!response.ok) {
+    if (debugEnabled && debugContext) {
+      try {
+        const responseDebug = await readResponseForDebug(response.clone())
+        logUpstreamDebugFailure(debugContext, {
+          response: {
+            status: response.status,
+            statusText: response.statusText,
+            headers: Object.fromEntries(response.headers.entries()),
+            body: responseDebug.summary,
+          },
+        })
+      } catch (debugError) {
+        logUpstreamDebugFailure(debugContext, {
+          response: {
+            status: response.status,
+            statusText: response.statusText,
+            debugError: debugError instanceof Error ? debugError.message : String(debugError),
+          },
+        })
+      }
+    }
+    throw new ApiError('upstream_error', await getUpstreamErrorMessage(response, secrets), 502)
+  }
+
+  const payload = await response.json()
+  let imageResults
+  try {
+    imageResults = parseResponsesImageResults(payload, mime)
+  } catch (error) {
+    if (debugEnabled && debugContext) {
+      logUpstreamDebugFailure(debugContext, {
+        response: {
+          status: response.status,
+          statusText: response.statusText,
+          headers: Object.fromEntries(response.headers.entries()),
+          body: sanitizeDebugValue(payload),
+        },
+        parseError: error instanceof Error ? error.message : String(error),
+      })
+    }
+    throw error
+  }
   const actualParams = mergeActualParams(imageResults[0]?.actualParams ?? {})
   return {
     images: imageResults.map((result) => result.image),

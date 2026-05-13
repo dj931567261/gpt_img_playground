@@ -31,6 +31,10 @@ import {
 import { orderInputImagesForMask } from './lib/mask'
 import { normalizeImageSize } from './lib/size'
 import {
+  SUPPORTED_INPUT_IMAGE_FORMAT_LABEL,
+  isSupportedInputImageMimeType,
+} from './lib/imageInput'
+import {
   createTaskTimeoutMessage,
   getTaskElapsedMs,
   getTaskRemainingMs,
@@ -47,6 +51,9 @@ import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate'
 const imageCache = new Map<string, string>()
 const JOB_POLL_INTERVAL_MS = 3000
 const JOB_POLL_FAILURE_LIMIT = 3
+const JOB_STATUS_RECOVERY_TIMEOUT_SECONDS = 10
+const JOB_RESULT_FETCH_TIMEOUT_SECONDS = 60
+const JOB_RESULT_SAVE_TIMEOUT_MS = 30000
 
 export function getCachedImage(id: string): string | undefined {
   return imageCache.get(id)
@@ -84,8 +91,26 @@ function getTaskPollTimeoutSeconds(task: TaskRecord, settings: AppSettings, now 
   return Math.min(requestTimeoutSeconds, remainingSeconds)
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(message)), timeoutMs)
+  })
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timeoutId) clearTimeout(timeoutId)
+  })
+}
+
+function getErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
 function getTaskTimeoutError(task: TaskRecord, fallbackTimeout = DEFAULT_SETTINGS.timeout): Error {
   return new Error(createTaskTimeoutMessage(getTaskTimeoutSeconds(task, fallbackTimeout)))
+}
+
+function getTaskFinalizeError(err: unknown): Error {
+  return new Error(`服务端已完成，但浏览器保存结果失败：${getErrorMessage(err)}`)
 }
 
 function releaseTaskInputCache(task: TaskRecord) {
@@ -396,6 +421,10 @@ export async function initStore() {
     }
 
     if (hasTaskTimedOut(normalizedTask, initializedAt, fallbackTimeoutSeconds)) {
+      if (normalizedTask.remoteJobId && normalizedTask.remoteJobSecret) {
+        return normalizedTask
+      }
+
       const elapsed = getTaskTimeoutMs(normalizedTask, fallbackTimeoutSeconds)
       return {
         ...normalizedTask,
@@ -460,6 +489,7 @@ async function prepareTaskInputs(task: TaskRecord) {
   for (const imgId of task.inputImageIds) {
     const dataUrl = await ensureImageCached(imgId)
     if (!dataUrl) throw new Error('输入图片已不存在')
+    assertSupportedInputImageDataUrl(dataUrl)
     inputDataUrls.push(dataUrl)
   }
 
@@ -467,6 +497,7 @@ async function prepareTaskInputs(task: TaskRecord) {
   if (task.maskImageId) {
     maskDataUrl = await ensureImageCached(task.maskImageId)
     if (!maskDataUrl) throw new Error('遮罩图片已不存在')
+    assertSupportedInputImageDataUrl(maskDataUrl)
   }
 
   if (maskDataUrl && inputDataUrls[0]) {
@@ -493,6 +524,16 @@ async function prepareTaskInputs(task: TaskRecord) {
   }
 }
 
+function getDataUrlMimeType(dataUrl: string): string {
+  return String(dataUrl || '').match(/^data:([^;,]+)[;,]/i)?.[1] || ''
+}
+
+function assertSupportedInputImageDataUrl(dataUrl: string) {
+  if (!isSupportedInputImageMimeType(getDataUrlMimeType(dataUrl))) {
+    throw new Error(`仅支持 ${SUPPORTED_INPUT_IMAGE_FORMAT_LABEL} 图片`)
+  }
+}
+
 function showTaskImageOptimizationToast(optimizedImageCount: number, resizedImageCount: number) {
   if (optimizedImageCount <= 0) return
   useStore.getState().showToast(
@@ -510,7 +551,11 @@ async function finalizeTaskSuccess(taskId: string, task: TaskRecord, result: Awa
 
   const outputIds: string[] = []
   for (const dataUrl of result.images) {
-    const imgId = await storeImage(dataUrl, 'generated')
+    const imgId = await withTimeout(
+      storeImage(dataUrl, 'generated'),
+      JOB_RESULT_SAVE_TIMEOUT_MS,
+      '浏览器保存生成图片超时，请检查浏览器存储空间后重试',
+    )
     imageCache.set(imgId, dataUrl)
     outputIds.push(imgId)
   }
@@ -573,7 +618,7 @@ function failTask(taskId: string, task: TaskRecord, err: unknown) {
   const elapsed = getTaskElapsedMs(task, Date.now(), fallbackTimeoutSeconds) ?? 0
   updateTaskInStore(taskId, {
     status: 'error',
-    error: err instanceof Error ? err.message : String(err),
+    error: getErrorMessage(err),
     finishedAt: task.createdAt + elapsed,
     elapsed,
     remoteJobId: undefined,
@@ -597,13 +642,11 @@ async function trackRemoteJob(taskId: string, remoteJobId: string, remoteJobSecr
       return
     }
 
-    if (hasTaskTimedOut(currentTask, Date.now(), settings.timeout)) {
-      failTask(taskId, currentTask, getTaskTimeoutError(currentTask, settings.timeout))
-      return
-    }
-
     try {
-      const timeout = getTaskPollTimeoutSeconds(currentTask, settings)
+      const currentTaskTimedOut = hasTaskTimedOut(currentTask, Date.now(), settings.timeout)
+      const timeout = currentTaskTimedOut
+        ? JOB_STATUS_RECOVERY_TIMEOUT_SECONDS
+        : getTaskPollTimeoutSeconds(currentTask, settings)
       const status = await fetchImageJobStatus({ jobId: remoteJobId, jobSecret: remoteJobSecret }, timeout)
       consecutiveFailures = 0
 
@@ -617,12 +660,11 @@ async function trackRemoteJob(taskId: string, remoteJobId: string, remoteJobSecr
         return
       }
 
-      if (hasTaskTimedOut(latestTask, Date.now(), settings.timeout)) {
-        failTask(taskId, latestTask, getTaskTimeoutError(latestTask, settings.timeout))
-        return
-      }
-
       if (status.status === 'queued' || status.status === 'running') {
+        if (hasTaskTimedOut(latestTask, Date.now(), settings.timeout)) {
+          failTask(taskId, latestTask, getTaskTimeoutError(latestTask, settings.timeout))
+          return
+        }
         await sleep(Math.min(JOB_POLL_INTERVAL_MS, getTaskRemainingMs(latestTask, Date.now(), settings.timeout)))
         continue
       }
@@ -632,7 +674,7 @@ async function trackRemoteJob(taskId: string, remoteJobId: string, remoteJobSecr
         return
       }
 
-      const resultTimeout = getTaskPollTimeoutSeconds(latestTask, settings)
+      const resultTimeout = JOB_RESULT_FETCH_TIMEOUT_SECONDS
       const result = await fetchImageJobResult({ jobId: remoteJobId, jobSecret: remoteJobSecret }, resultTimeout)
 
       const finalTask = useStore.getState().tasks.find((task) => task.id === taskId)
@@ -645,12 +687,19 @@ async function trackRemoteJob(taskId: string, remoteJobId: string, remoteJobSecr
         return
       }
 
-      if (hasTaskTimedOut(finalTask, Date.now(), settings.timeout)) {
-        failTask(taskId, finalTask, getTaskTimeoutError(finalTask, settings.timeout))
-        return
+      try {
+        await finalizeTaskSuccess(taskId, finalTask, result)
+      } catch (err) {
+        const saveFailedTask = useStore.getState().tasks.find((task) => task.id === taskId)
+        if (
+          saveFailedTask &&
+          saveFailedTask.status === 'running' &&
+          saveFailedTask.remoteJobId === remoteJobId &&
+          saveFailedTask.remoteJobSecret === remoteJobSecret
+        ) {
+          failTask(taskId, saveFailedTask, getTaskFinalizeError(err))
+        }
       }
-
-      await finalizeTaskSuccess(taskId, finalTask, result)
       return
     } catch (err) {
       const latestTask = useStore.getState().tasks.find((task) => task.id === taskId)
@@ -1118,7 +1167,9 @@ export async function importData(file: File) {
 
 /** 添加图片到输入（文件上传）—— 仅放入内存缓存，不写 IndexedDB */
 export async function addImageFromFile(file: File): Promise<void> {
-  if (!file.type.startsWith('image/')) return
+  if (!isSupportedInputImageMimeType(file.type)) {
+    throw new Error(`仅支持 ${SUPPORTED_INPUT_IMAGE_FORMAT_LABEL} 图片`)
+  }
   const dataUrl = await fileToDataUrl(file)
   const id = await hashDataUrl(dataUrl)
   imageCache.set(id, dataUrl)
@@ -1129,7 +1180,9 @@ export async function addImageFromFile(file: File): Promise<void> {
 export async function addImageFromUrl(src: string): Promise<void> {
   const res = await fetch(src)
   const blob = await res.blob()
-  if (!blob.type.startsWith('image/')) throw new Error('不是有效的图片')
+  if (!isSupportedInputImageMimeType(blob.type)) {
+    throw new Error(`仅支持 ${SUPPORTED_INPUT_IMAGE_FORMAT_LABEL} 图片`)
+  }
   const dataUrl = await blobToDataUrl(blob)
   const id = await hashDataUrl(dataUrl)
   imageCache.set(id, dataUrl)

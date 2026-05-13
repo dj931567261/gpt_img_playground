@@ -1,9 +1,11 @@
 import { useState } from 'react'
 import { useStore } from '../store'
+import ExamplesModal from './ExamplesModal'
 import HelpModal from './HelpModal'
 
 export default function Header() {
   const setShowSettings = useStore((s) => s.setShowSettings)
+  const [showExamples, setShowExamples] = useState(false)
   const [showHelp, setShowHelp] = useState(false)
 
   return (
@@ -23,9 +25,32 @@ export default function Header() {
         </div>
         <div className="flex items-center gap-1">
           <button
+            onClick={() => setShowExamples(true)}
+            className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-900 transition-colors"
+            title="示例"
+            aria-label="打开示例"
+          >
+            <svg
+              className="w-5 h-5 text-gray-600 dark:text-gray-400"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              viewBox="0 0 24 24"
+            >
+              <rect x="3" y="3" width="7" height="7" rx="1.5" />
+              <rect x="14" y="3" width="7" height="7" rx="1.5" />
+              <rect x="3" y="14" width="7" height="7" rx="1.5" />
+              <path d="M16.5 15.5 18 14l1.5 1.5" />
+              <path d="M18 14v7" />
+            </svg>
+          </button>
+          <button
             onClick={() => setShowHelp(true)}
             className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-900 transition-colors"
             title="操作指南"
+            aria-label="打开操作指南"
           >
             <svg
               className="w-5 h-5 text-gray-600 dark:text-gray-400"
@@ -45,6 +70,7 @@ export default function Header() {
             onClick={() => setShowSettings(true)}
             className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-900 transition-colors"
             title="设置"
+            aria-label="打开设置"
           >
             <svg
               className="w-5 h-5 text-gray-600 dark:text-gray-400"
@@ -68,6 +94,7 @@ export default function Header() {
           </button>
         </div>
       </div>
+      {showExamples && <ExamplesModal onClose={() => setShowExamples(false)} />}
       {showHelp && <HelpModal onClose={() => setShowHelp(false)} />}
     </header>
   )

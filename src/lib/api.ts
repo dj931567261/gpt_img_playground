@@ -352,11 +352,89 @@ export interface ManagedKeyQuotaResult {
   channelName: string
   model: string
   apiMode: ApiMode
+  codexCli?: boolean
+  routingMode?: 'single_channel' | 'all_enabled_channels'
+  availableChannelCount?: number
   quotaTotal: number
   quotaRemaining: number
   enabled: boolean
   channelEnabled: boolean
   lastUsedAt: string | null
+}
+
+export interface ImageExamplePreset {
+  id: string
+  title: string
+  prompt: string
+  imageDataUrl: string
+  params: TaskParams
+  clickCount: number
+}
+
+function normalizeExamplePreset(value: unknown): ImageExamplePreset | null {
+  if (!isRecord(value)) return null
+  const id = typeof value.id === 'string' ? value.id.trim() : ''
+  const title = typeof value.title === 'string' ? value.title.trim() : ''
+  const prompt = typeof value.prompt === 'string' ? value.prompt.trim() : ''
+  const imageDataUrl = typeof value.imageDataUrl === 'string' ? value.imageDataUrl.trim() : ''
+  if (!id || !title || !prompt || !imageDataUrl) return null
+
+  const rawParams = isRecord(value.params) ? value.params : {}
+  const outputFormat = rawParams.output_format === 'jpeg' || rawParams.output_format === 'webp'
+    ? rawParams.output_format
+    : 'png'
+  const compression = typeof rawParams.output_compression === 'number'
+    ? Math.max(0, Math.min(100, Math.floor(rawParams.output_compression)))
+    : null
+
+  return {
+    id,
+    title,
+    prompt,
+    imageDataUrl,
+    params: {
+      size: typeof rawParams.size === 'string' && rawParams.size.trim() ? rawParams.size.trim() : 'auto',
+      quality: rawParams.quality === 'low' || rawParams.quality === 'medium' || rawParams.quality === 'high'
+        ? rawParams.quality
+        : 'auto',
+      output_format: outputFormat,
+      output_compression: outputFormat === 'png' ? null : compression,
+      moderation: rawParams.moderation === 'low' ? 'low' : 'auto',
+      n: typeof rawParams.n === 'number' ? Math.max(1, Math.min(4, Math.floor(rawParams.n))) : 1,
+    },
+    clickCount: typeof value.clickCount === 'number' ? Math.max(0, Math.floor(value.clickCount)) : 0,
+  }
+}
+
+export async function fetchImageExamples(): Promise<ImageExamplePreset[]> {
+  const response = await fetch('/api/examples', {
+    cache: 'no-store',
+    headers: {
+      'Cache-Control': 'no-store, no-cache, max-age=0',
+      Pragma: 'no-cache',
+    },
+  })
+  if (!response.ok) throw new Error(await getApiErrorMessage(response))
+
+  const payload = await response.json()
+  if (!Array.isArray(payload)) return []
+  return payload
+    .map(normalizeExamplePreset)
+    .filter((example): example is ImageExamplePreset => Boolean(example))
+}
+
+export async function recordImageExampleClick(id: string): Promise<void> {
+  const exampleId = String(id || '').trim()
+  if (!exampleId) return
+  const response = await fetch(`/api/examples/${encodeURIComponent(exampleId)}/click`, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: {
+      'Cache-Control': 'no-store, no-cache, max-age=0',
+      Pragma: 'no-cache',
+    },
+  })
+  if (!response.ok) throw new Error(await getApiErrorMessage(response))
 }
 
 function parseResponsesImageResults(payload: ResponsesApiResponse, fallbackMime: string): Array<{
@@ -640,6 +718,9 @@ export async function fetchManagedKeyQuota(
       channelName: typeof payload.channelName === 'string' ? payload.channelName : '',
       model: typeof payload.model === 'string' ? payload.model : '',
       apiMode: payload.apiMode === 'responses' ? 'responses' : 'images',
+      codexCli: Boolean(payload.codexCli),
+      routingMode: payload.routingMode === 'single_channel' ? 'single_channel' : 'all_enabled_channels',
+      availableChannelCount: typeof payload.availableChannelCount === 'number' ? payload.availableChannelCount : undefined,
       quotaTotal: payload.quotaTotal,
       quotaRemaining: payload.quotaRemaining,
       enabled: Boolean(payload.enabled),

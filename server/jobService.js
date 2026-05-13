@@ -184,7 +184,7 @@ export function createImageJobService({ db, env = process.env, now = () => Date.
         : new ApiError('internal_error', error instanceof Error ? error.message : String(error), 500)
       db.updateImageJob(job.id, {
         status: 'error',
-        errorMessage: apiError.message,
+        errorMessage: apiError.publicMessage || apiError.message,
         resultPath: null,
         finishedAt: new Date(now()).toISOString(),
       })

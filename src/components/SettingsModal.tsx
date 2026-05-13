@@ -406,7 +406,7 @@ export default function SettingsModal() {
                         {!managedQuota.enabled
                           ? ' · 当前托管 Key 已停用'
                           : !managedQuota.channelEnabled
-                            ? ' · 当前上游渠道已停用'
+                            ? ' · 当前没有可用渠道'
                             : managedQuota.channelName
                               ? ` · 渠道：${managedQuota.channelName}`
                               : ''}

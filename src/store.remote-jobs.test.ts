@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_PARAMS, DEFAULT_SETTINGS } from './types'
 import type { TaskRecord } from './types'
 
@@ -78,6 +78,7 @@ vi.mock('./lib/canvasImage', () => ({
   validateMaskMatchesImage: vi.fn(async () => 'partial'),
 }))
 
+import { storeImage } from './lib/db'
 import { initStore, useStore } from './store'
 
 function runningRemoteTask(overrides: Partial<TaskRecord> = {}): TaskRecord {
@@ -118,6 +119,12 @@ describe('remote image job tracking', () => {
     apiMocks.submitImageJob.mockReset()
     apiMocks.fetchImageJobStatus.mockReset()
     apiMocks.fetchImageJobResult.mockReset()
+    vi.mocked(storeImage).mockReset()
+    vi.mocked(storeImage).mockImplementation(async (dataUrl: string, source = 'upload') => {
+      const id = `img-${dbState.images.size + 1}`
+      dbState.images.set(id, { id, dataUrl, source, createdAt: Date.now() })
+      return id
+    })
 
     useStore.setState({
       settings: { ...DEFAULT_SETTINGS, generationMode: 'managed', managedKey: 'mgk_test' },
@@ -142,6 +149,10 @@ describe('remote image job tracking', () => {
     })
   })
 
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
   it('stops polling immediately when the backend job has already failed', async () => {
     const task = runningRemoteTask()
     dbState.tasks.set(task.id, { ...task })
@@ -163,5 +174,98 @@ describe('remote image job tracking', () => {
     expect(useStore.getState().detailTaskId).toBe(task.id)
     expect(apiMocks.fetchImageJobStatus).toHaveBeenCalledTimes(1)
     expect(apiMocks.fetchImageJobResult).not.toHaveBeenCalled()
+  })
+
+  it('recovers a completed backend job after the local timeout has elapsed', async () => {
+    const task = runningRemoteTask({
+      createdAt: Date.now() - ((DEFAULT_SETTINGS.timeout + 5) * 1000),
+    })
+    dbState.tasks.set(task.id, { ...task })
+    apiMocks.fetchImageJobStatus.mockResolvedValue({
+      id: task.remoteJobId,
+      status: 'done',
+      createdAt: task.createdAt,
+      startedAt: task.createdAt,
+      finishedAt: Date.now(),
+      error: null,
+    })
+    apiMocks.fetchImageJobResult.mockResolvedValue({
+      images: ['data:image/png;base64,result'],
+      actualParams: { n: 1 },
+      actualParamsList: [],
+      revisedPrompts: [],
+    })
+
+    await initStore()
+    const completedTask = await waitForTask(task.id, (currentTask) => currentTask?.status === 'done')
+
+    expect(completedTask.outputImages).toHaveLength(1)
+    expect(completedTask.remoteJobId).toBeUndefined()
+    expect(completedTask.remoteJobSecret).toBeUndefined()
+    expect(apiMocks.fetchImageJobStatus).toHaveBeenCalledTimes(1)
+    expect(apiMocks.fetchImageJobResult).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a completed backend job from being discarded when the timeout expires during status polling', async () => {
+    const now = Date.now()
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(now)
+    const task = runningRemoteTask({
+      createdAt: now - ((DEFAULT_SETTINGS.timeout * 1000) - 500),
+    })
+    dbState.tasks.set(task.id, { ...task })
+    apiMocks.fetchImageJobStatus.mockImplementation(async () => {
+      nowSpy.mockReturnValue(now + 1000)
+      return {
+        id: task.remoteJobId,
+        status: 'done',
+        createdAt: task.createdAt,
+        startedAt: task.createdAt,
+        finishedAt: now + 1000,
+        error: null,
+      }
+    })
+    apiMocks.fetchImageJobResult.mockResolvedValue({
+      images: ['data:image/png;base64,result'],
+      actualParams: { n: 1 },
+      actualParamsList: [],
+      revisedPrompts: [],
+    })
+
+    await initStore()
+    const completedTask = await waitForTask(task.id, (currentTask) => currentTask?.status === 'done')
+
+    expect(completedTask.outputImages).toHaveLength(1)
+    expect(apiMocks.fetchImageJobResult).toHaveBeenCalledWith(
+      { jobId: task.remoteJobId, jobSecret: task.remoteJobSecret },
+      60,
+    )
+  })
+
+  it('fails clearly when the backend job is done but the browser cannot save the result', async () => {
+    const task = runningRemoteTask()
+    dbState.tasks.set(task.id, { ...task })
+    apiMocks.fetchImageJobStatus.mockResolvedValue({
+      id: task.remoteJobId,
+      status: 'done',
+      createdAt: task.createdAt,
+      startedAt: task.createdAt,
+      finishedAt: Date.now(),
+      error: null,
+    })
+    apiMocks.fetchImageJobResult.mockResolvedValue({
+      images: ['data:image/png;base64,result'],
+      actualParams: { n: 1 },
+      actualParamsList: [],
+      revisedPrompts: [],
+    })
+    vi.mocked(storeImage).mockRejectedValueOnce(new Error('QuotaExceededError'))
+
+    await initStore()
+    const failedTask = await waitForTask(task.id, (currentTask) => currentTask?.status === 'error')
+
+    expect(failedTask.error).toContain('服务端已完成，但浏览器保存结果失败')
+    expect(failedTask.error).toContain('QuotaExceededError')
+    expect(apiMocks.fetchImageJobStatus).toHaveBeenCalledTimes(1)
+    expect(apiMocks.fetchImageJobResult).toHaveBeenCalledTimes(1)
   })
 })

@@ -6,6 +6,7 @@ import { ActualValueBadge, DetailParamValue } from '../lib/paramDisplay'
 import { copyImageSourceToClipboard, copyTextToClipboard, getClipboardFailureMessage } from '../lib/clipboard'
 import { createMaskPreviewDataUrl } from '../lib/canvasImage'
 import { formatElapsedMs, getTaskElapsedMs } from '../lib/taskTiming'
+import { formatDisplayErrorMessage } from '../lib/errorDisplay'
 
 export default function DetailModal() {
   const tasks = useStore((s) => s.tasks)
@@ -164,6 +165,7 @@ export default function DetailModal() {
   const hasHandledPromptWarning = settings.codexCli || dismissedCodexCliPrompts.includes(codexCliPromptKey)
   const showPromptWarning = Boolean(currentOutputImageId && (!currentRevisedPrompt || showRevisedPrompt) && !hasHandledPromptWarning)
   const aggregateActualParams = outputLen > 0 ? { ...task.actualParams, n: outputLen } : task.actualParams
+  const displayError = formatDisplayErrorMessage(task.error)
 
   const formatTime = (ts: number | null) => {
     if (!ts) return ''
@@ -205,9 +207,8 @@ export default function DetailModal() {
   }
 
   const handleCopyError = async () => {
-    const errorText = task.error || '生成失败'
     try {
-      await copyTextToClipboard(errorText)
+      await copyTextToClipboard(displayError)
       showToast('完整报错已复制', 'success')
     } catch (err) {
       showToast(getClipboardFailureMessage('复制报错失败', err), 'error')
@@ -370,7 +371,7 @@ export default function DetailModal() {
                 data-selectable-text
                 className="max-h-44 overflow-y-auto rounded-2xl border border-red-200/70 bg-red-50/70 p-3 text-left text-xs leading-5 text-red-600 whitespace-pre-wrap break-words custom-scrollbar dark:border-red-400/20 dark:bg-red-500/10 dark:text-red-300"
               >
-                {task.error || '生成失败'}
+                {displayError}
               </div>
               <div className="mt-3 flex items-center justify-center gap-2">
                 <button
